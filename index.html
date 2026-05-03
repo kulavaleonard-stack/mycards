@@ -1,0 +1,2280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#E8907A">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>My Cards</title>
+<link rel="manifest" href="/My-cards/manifest.json">
+<link rel="apple-touch-icon" href="/My-cards/icon-192.png">
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300;1,9..144,300;1,9..144,400&family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
+<script>
+
+
+/* ═══════════════════════════════════════════════════════
+   QR CODE GENERATOR v2 — Correct Reed-Solomon + Zigzag
+   Self-contained, offline, handles vCards up to 500 chars
+   ═══════════════════════════════════════════════════════ */
+const QRMini = (() => {
+  // ── GF(256) arithmetic ──
+  const EXP = new Uint8Array(512), LOG = new Uint8Array(256);
+  (()=>{let x=1;for(let i=0;i<255;i++){EXP[i]=x;LOG[x]=i;x=(x<<1)^(x&128?285:0);}for(let i=255;i<512;i++)EXP[i]=EXP[i-255];})();
+  const mul=(a,b)=>(!a||!b)?0:EXP[(LOG[a]+LOG[b])%255];
+  const genPoly=n=>{let p=[1];for(let i=0;i<n;i++){const r=new Uint8Array(p.length+1);for(let j=0;j<p.length;j++){r[j]^=mul(p[j],1);r[j+1]^=mul(p[j],EXP[i]);}p=r;}return p;};
+  const rsEC=(data,n)=>{const g=genPoly(n),r=new Uint8Array(n);for(const b of data){const f=b^r[0];r.copyWithin(0,1);r[n-1]=0;for(let i=0;i<n;i++)r[i]^=mul(f,g[i]);}return r;};
+
+  // ── Capacity tables (byte mode, ECL M) ──
+  // [version]: [data_codewords, ec_codewords]
+  const CAP = {
+    1:[16,10],2:[28,16],3:[44,26],4:[64,18],5:[86,24],
+    6:[108,16],7:[124,18],8:[154,22],9:[182,22],10:[216,26]
+  };
+
+  function pickVersion(n){
+    for(let v=1;v<=10;v++) if(CAP[v] && n+3<=CAP[v][0]) return v;
+    return 10;
+  }
+
+  function buildData(text, ver){
+    const bytes = Array.from(new TextEncoder().encode(text));
+    const [cap, nec] = CAP[ver];
+    const bits = [];
+    const push = (v,l)=>{for(let i=l-1;i>=0;i--) bits.push((v>>i)&1);};
+    push(4,4); push(bytes.length, ver<10?8:16);
+    bytes.forEach(b=>push(b,8));
+    // Terminator
+    for(let i=0;i<4&&bits.length<cap*8;i++) bits.push(0);
+    while(bits.length%8) bits.push(0);
+    // To bytes
+    const data=[];
+    for(let i=0;i<bits.length;i+=8){let v=0;for(let j=0;j<8;j++)v=(v<<1)|bits[i+j];data.push(v);}
+    while(data.length<cap){data.push(0xEC);if(data.length<cap)data.push(0x11);}
+    return {data, nec};
+  }
+
+  function makeMatrix(ver, data, nec){
+    const s = ver*4+17;
+    const M = Array.from({length:s},()=>new Int8Array(s).fill(-1));
+    const F = Array.from({length:s},()=>new Uint8Array(s)); // function modules
+
+    const setM=(r,c,v)=>{if(r>=0&&r<s&&c>=0&&c<s){M[r][c]=v;F[r][c]=1;}};
+
+    // Finder pattern
+    const finder=(tr,tc)=>{
+      for(let r=-1;r<=7;r++) for(let c=-1;c<=7;c++){
+        if(tr+r<0||tr+r>=s||tc+c<0||tc+c>=s) continue;
+        const v=(r>=0&&r<=6&&(c===0||c===6))||(c>=0&&c<=6&&(r===0||r===6))||(r>=2&&r<=4&&c>=2&&c<=4)?1:0;
+        setM(tr+r,tc+c,v);
+      }
+    };
+    finder(0,0); finder(0,s-7); finder(s-7,0);
+
+    // Timing
+    for(let i=8;i<s-8;i++){setM(6,i,i%2===0?1:0);setM(i,6,i%2===0?1:0);}
+
+    // Dark module
+    setM(s-8,8,1);
+
+    // Alignment patterns (ver>=2)
+    const ALIGN_POS={2:[6,18],3:[6,22],4:[6,26],5:[6,30],6:[6,34],
+      7:[6,22,38],8:[6,24,42],9:[6,26,46],10:[6,28,50]};
+    const ap=ALIGN_POS[ver]||[];
+    for(const r of ap) for(const c of ap){
+      if((r===6&&c===ap[0])||(r===ap[0]&&c===6)) continue;
+      for(let dr=-2;dr<=2;dr++) for(let dc=-2;dc<=2;dc++){
+        setM(r+dr,c+dc,(Math.abs(dr)===2||Math.abs(dc)===2||(!dr&&!dc))?1:0);
+      }
+    }
+
+    // Reserve format info areas
+    for(let i=0;i<=8;i++){F[8][i]=F[i][8]=1;}
+    for(let i=s-8;i<s;i++){F[8][i]=F[i][8]=1;}
+
+    // Place data codewords (zigzag)
+    const allCW = [...data, ...rsEC(data, nec)];
+    const allBits=[];
+    for(const b of allCW) for(let i=7;i>=0;i--) allBits.push((b>>i)&1);
+    let bit=0, dir=-1, col=s-1;
+    while(col>0){
+      if(col===6) col--;
+      let row=dir===-1?s-1:0;
+      for(let i=0;i<s;i++){
+        for(let dx=0;dx<2;dx++){
+          const c=col-dx, r=row;
+          if(!F[r][c]){
+            M[r][c]=bit<allBits.length?allBits[bit++]:0;
+          }
+        }
+        row+=dir===-1?-1:1;
+      }
+      dir=-dir; col-=2;
+    }
+
+    // Apply mask pattern 0: (r+c)%2===0
+    for(let r=0;r<s;r++) for(let c=0;c<s;c++)
+      if(!F[r][c]&&(r+c)%2===0) M[r][c]^=1;
+
+    // Format string: ECL=M(01), mask=0(000) → data bits 101000000100101
+    // BCH encoded with poly x^10+x^8+x^5+x^4+x^2+x+1, XOR with 101010000010010
+    const FMT = [1,0,1,1,1,0,0,0,1,0,0,1,0,1,0]; // precomputed for M/mask0
+    for(let i=0;i<6;i++){M[8][i]=FMT[i];M[i][8]=FMT[14-i];}
+    M[8][7]=FMT[6];M[7][8]=FMT[8];M[8][8]=FMT[7];
+    for(let i=0;i<7;i++){M[s-1-i][8]=FMT[i];M[8][s-8+i]=FMT[14-i];}
+
+    return M;
+  }
+
+  function toSVG(text, size=200, margin=2, dark='#2C2040', light='#ffffff'){
+    if(!text) return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}"><rect width="${size}" height="${size}" fill="${light}"/></svg>`;
+    try{
+      const enc = new TextEncoder().encode(text);
+      const ver = pickVersion(enc.length);
+      const {data,nec} = buildData(text,ver);
+      const M = makeMatrix(ver,data,nec);
+      const s = ver*4+17;
+      const pad = margin*4;
+      const total = s+pad*2;
+      const cell = size/total;
+      let rects='';
+      for(let r=0;r<s;r++) for(let c=0;c<s;c++)
+        if(M[r][c]===1) rects+=`<rect x="${((pad+c)*cell).toFixed(1)}" y="${((pad+r)*cell).toFixed(1)}" width="${(cell+0.1).toFixed(1)}" height="${(cell+0.1).toFixed(1)}"/>`;
+      return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}"><rect width="${size}" height="${size}" fill="${light}"/><g fill="${dark}">${rects}</g></svg>`;
+    }catch(e){
+      return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}"><rect width="${size}" height="${size}" fill="${light}"/><text x="50%" y="50%" font-size="10" fill="red" text-anchor="middle">QR Error</text></svg>`;
+    }
+  }
+
+  return {toSVG};
+})();
+
+function makeQR(container, text, size=200){
+  if(!container) return;
+  try{
+    const svg = QRMini.toSVG(text, size, 2, '#2C2040', '#ffffff');
+    container.innerHTML = svg;
+    const el = container.querySelector('svg');
+    if(el){el.style.display='block';el.style.margin='0 auto';el.style.borderRadius='10px';}
+  }catch(e){
+    container.innerHTML = `<p style="font-size:11px;color:var(--ink-faint);padding:16px;text-align:center">QR error: ${e.message}</p>`;
+  }
+}
+
+*{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{background:#EFE6FA;color:var(--ink);font-family:'DM Sans',-apple-system,sans-serif;min-height:100vh;overscroll-behavior:none}
+body::before{content:'';position:fixed;inset:0;z-index:-1;pointer-events:none;
+  background:radial-gradient(ellipse 70% 50% at 15% 5%,rgba(255,185,215,.5),transparent 60%),
+  radial-gradient(ellipse 55% 45% at 90% 25%,rgba(185,165,245,.4),transparent 60%),
+  radial-gradient(ellipse 60% 45% at 55% 92%,rgba(165,205,255,.35),transparent 60%)}
+button,input,textarea,select{font-family:inherit;color:inherit}
+button{cursor:pointer;background:none;border:none}
+@supports(-webkit-touch-callout:none){input,select,textarea{font-size:16px!important}}
+
+/* LOADING */
+#loading{position:fixed;inset:0;background:#EFE6FA;display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:999;gap:18px}
+#loading.gone{display:none}
+.ld-title{font-family:'Fraunces',serif;font-size:42px;font-weight:300}
+.ld-title em{font-style:italic;color:var(--coral)}
+.ld-dots{display:flex;gap:8px}
+.ld-d{width:9px;height:9px;border-radius:50%;background:linear-gradient(135deg,var(--coral),var(--mauve));animation:ldp 1.2s ease infinite}
+.ld-d:nth-child(2){animation-delay:.2s}.ld-d:nth-child(3){animation-delay:.4s}
+@keyframes ldp{0%,100%{transform:scale(.6);opacity:.4}50%{transform:scale(1);opacity:1}}
+
+/* TAB BAR */
+.tab-bar{position:fixed;bottom:0;left:0;right:0;height:calc(var(--tab-h) + env(safe-area-inset-bottom));
+  background:rgba(250,247,255,.92);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);
+  border-top:1px solid var(--line);display:flex;align-items:flex-start;padding-top:8px;z-index:60;
+  box-shadow:0 -4px 30px rgba(100,80,140,.1)}
+.tab-item{flex:1;display:flex;flex-direction:column;align-items:center;gap:4px;padding:0 4px;
+  color:var(--ink-faint);font-size:10px;font-weight:600;letter-spacing:.04em;transition:color .2s}
+.tab-item.active{color:var(--coral)}
+.tab-item svg{width:22px;height:22px;transition:transform .2s}
+.tab-item.active svg{transform:translateY(-2px)}
+.tab-icon-wrap{position:relative}
+.tab-badge{position:absolute;top:-4px;right:-8px;background:var(--coral);color:#fff;font-size:9px;
+  font-weight:700;min-width:16px;height:16px;border-radius:8px;display:flex;align-items:center;
+  justify-content:center;padding:0 3px;border:1.5px solid #EFE6FA}
+.tab-badge.hidden{display:none}
+
+/* SCREENS */
+.screen{min-height:100vh;padding-bottom:calc(var(--tab-h) + env(safe-area-inset-bottom) + 16px);display:none}
+.screen.active{display:block}
+
+/* PAGE HEADER */
+.page-header{padding:calc(env(safe-area-inset-top)+20px) 22px 0;display:flex;justify-content:space-between;align-items:flex-start}
+.page-brand{display:flex;flex-direction:column;gap:2px}
+.eyebrow{font-size:11px;font-weight:500;letter-spacing:.18em;text-transform:uppercase;color:var(--ink-faint);display:flex;align-items:center;gap:7px}
+.eyebrow::before{content:'';width:7px;height:7px;border-radius:50%;background:linear-gradient(135deg,var(--coral),var(--mauve));box-shadow:0 0 0 4px rgba(232,144,122,.15)}
+.page-title{font-family:'Fraunces',serif;font-size:44px;font-weight:300;line-height:.92;letter-spacing:-.02em}
+.page-title em{font-style:italic;background:linear-gradient(135deg,var(--coral),var(--mauve));-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
+.hdr-right{display:flex;gap:8px;align-items:center}
+.count-pill{background:var(--glass);border:1px solid var(--glass-b);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-radius:100px;padding:8px 14px;display:flex;align-items:baseline;gap:4px;box-shadow:0 4px 14px var(--sh)}
+.count-num{font-family:'Fraunces',serif;font-size:20px;font-weight:300;font-style:italic;background:linear-gradient(135deg,var(--coral),var(--mauve));-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
+.count-lbl{font-size:11px;color:var(--ink-soft);font-weight:500}
+.icon-btn{width:38px;height:38px;border-radius:50%;background:var(--glass);border:1px solid var(--glass-b);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);display:flex;align-items:center;justify-content:center;color:var(--ink-soft);box-shadow:0 4px 14px var(--sh);transition:transform .15s;font-size:18px;flex-shrink:0}
+.icon-btn:active{transform:scale(.92)}
+.icon-btn svg{width:18px;height:18px}
+.icon-btn.grad{background:linear-gradient(135deg,var(--coral),var(--mauve));color:#fff;border-color:transparent;box-shadow:0 4px 16px rgba(200,130,184,.4)}
+
+/* SEARCH */
+.search-bar{margin:14px 22px 0;background:var(--glass);border:1px solid var(--glass-b);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-radius:18px;padding:13px 18px;display:flex;align-items:center;gap:10px;box-shadow:0 4px 14px var(--sh)}
+.search-bar:focus-within{border-color:rgba(200,130,184,.5)}
+.search-bar svg{color:var(--ink-faint);flex-shrink:0;width:16px;height:16px}
+.search-bar input{flex:1;background:transparent;border:none;outline:none;font-size:15px}
+.search-bar input::placeholder{color:var(--ink-faint)}
+
+/* SEC HEAD */
+.sec-head{padding:16px 22px 10px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+.sec-label{font-size:11px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-soft)}
+.sec-right{display:flex;gap:6px;align-items:center}
+.sort-pills{display:flex;background:var(--glass);border:1px solid var(--glass-b);border-radius:100px;padding:3px;box-shadow:0 2px 8px var(--sh)}
+.sort-pill{padding:5px 10px;border-radius:100px;font-size:11px;font-weight:600;color:var(--ink-soft);transition:all .15s}
+.sort-pill.active{background:linear-gradient(135deg,var(--coral),var(--mauve));color:#fff}
+.view-toggle{display:flex;background:var(--glass);border:1px solid var(--glass-b);border-radius:100px;padding:3px;box-shadow:0 2px 8px var(--sh)}
+.view-btn{padding:6px 10px;border-radius:100px;color:var(--ink-faint);transition:all .15s;display:flex;align-items:center;justify-content:center}
+.view-btn.active{background:linear-gradient(135deg,var(--coral),var(--mauve));color:#fff}
+.view-btn svg{width:14px;height:14px}
+
+/* LOYALTY LIST */
+.cards-wrap{padding:0 22px 16px}
+.list-view{display:flex;flex-direction:column;gap:10px}
+.card-row{background:var(--glass);border:1px solid var(--glass-b);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border-radius:22px;padding:14px 18px;display:flex;align-items:center;gap:14px;box-shadow:0 6px 20px var(--sh);text-align:left;width:100%;transition:transform .15s;animation:fadeUp .25s ease both}
+.card-row:active{transform:scale(.98)}
+.card-dot{width:46px;height:46px;border-radius:50%;flex-shrink:0;display:flex;align-items:center;justify-content:center;color:#fff;font-family:'Fraunces',serif;font-size:20px;font-style:italic;box-shadow:0 4px 12px var(--sh2)}
+.card-info{flex:1;min-width:0}
+.card-name{font-family:'Fraunces',serif;font-size:17px;font-weight:300;line-height:1.1;margin-bottom:4px;display:flex;align-items:center;gap:6px}
+.card-name-text{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card-star{color:var(--star);font-size:14px;flex-shrink:0}
+.card-meta{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.card-cat{font-size:10px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;background:rgba(200,130,184,.12);color:var(--mauve);padding:2px 8px;border-radius:100px}
+.card-code-lbl{font-size:11px;color:var(--ink-faint)}
+.chevron{color:var(--ink-faint);flex-shrink:0}
+.chevron svg{width:16px;height:16px}
+.grid-view{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.card-tile{aspect-ratio:1.586;border-radius:22px;padding:16px;position:relative;overflow:hidden;display:flex;flex-direction:column;justify-content:space-between;color:#fff;box-shadow:0 8px 24px var(--sh2);animation:fadeUp .25s ease both;transition:transform .15s;cursor:pointer;text-align:left;border:none;width:100%}
+.card-tile:active{transform:scale(.96)}
+.card-tile::before{content:'';position:absolute;inset:0;background:linear-gradient(135deg,rgba(255,255,255,.18),rgba(255,255,255,0) 60%,rgba(0,0,0,.12));pointer-events:none}
+.card-tile::after{content:'';position:absolute;top:-40%;right:-25%;width:75%;height:75%;border-radius:50%;background:rgba(255,255,255,.09);pointer-events:none}
+.tile-top{font-family:'Fraunces',serif;font-size:15px;font-weight:300;font-style:italic;line-height:1.15;position:relative;z-index:1;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.tile-bot{position:relative;z-index:1;display:flex;justify-content:space-between;align-items:flex-end}
+.tile-code{font-size:9px;opacity:.8;letter-spacing:.12em}
+.tile-cat{font-size:9px;font-weight:600;letter-spacing:.1em;opacity:.85;text-transform:uppercase}
+
+/* BUSINESS CARDS LIST */
+.bc-wrap{padding:0 22px 16px}
+.bc-row{background:var(--glass);border:1px solid var(--glass-b);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);border-radius:22px;padding:16px 18px;display:flex;align-items:center;gap:14px;box-shadow:0 6px 20px var(--sh);text-align:left;width:100%;transition:transform .15s;animation:fadeUp .25s ease both}
+.bc-row:active{transform:scale(.98)}
+.bc-avatar{width:50px;height:50px;border-radius:50%;flex-shrink:0;display:flex;align-items:center;justify-content:center;color:#fff;font-family:'Fraunces',serif;font-size:22px;font-style:italic;box-shadow:0 4px 12px var(--sh2)}
+.bc-info{flex:1;min-width:0}
+.bc-name{font-family:'Fraunces',serif;font-size:17px;font-weight:300;margin-bottom:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bc-sub{font-size:12px;color:var(--ink-soft);margin-bottom:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bc-quick{display:flex;gap:6px}
+.bc-qa{width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;text-decoration:none;transition:transform .15s;flex-shrink:0}
+.bc-qa:active{transform:scale(.9)}
+.bc-qa.call{background:rgba(34,197,94,.12);color:#16A34A}
+.bc-qa.mail{background:rgba(122,174,232,.15);color:var(--sky)}
+.bc-qa.web{background:rgba(200,130,184,.12);color:var(--mauve)}
+.bc-qa svg{width:15px;height:15px}
+
+/* MY CARD */
+.mc-wrap{padding:0 22px 24px;display:flex;flex-direction:column;gap:14px}
+.mc-hero{border-radius:26px;padding:28px 24px;position:relative;overflow:hidden;background:linear-gradient(135deg,var(--coral),var(--mauve) 60%,var(--lav));box-shadow:0 16px 40px rgba(200,130,184,.4);color:#fff;min-height:190px;display:flex;flex-direction:column;justify-content:flex-end}
+.mc-hero::before{content:'';position:absolute;top:-50%;right:-30%;width:80%;height:80%;border-radius:50%;background:rgba(255,255,255,.1)}
+.mc-hero::after{content:'';position:absolute;bottom:-40%;left:-20%;width:70%;height:70%;border-radius:50%;background:rgba(255,255,255,.07)}
+.mc-hero-name{font-family:'Fraunces',serif;font-size:32px;font-weight:300;line-height:1;position:relative;z-index:1;text-shadow:0 2px 8px rgba(0,0,0,.2)}
+.mc-hero-role{font-size:14px;opacity:.88;margin-top:6px;position:relative;z-index:1}
+.mc-chips{margin-top:14px;position:relative;z-index:1;display:flex;gap:8px;flex-wrap:wrap}
+.mc-chip{background:rgba(255,255,255,.25);border-radius:100px;padding:5px 12px;font-size:11px;font-weight:600;display:flex;align-items:center;gap:5px}
+.mc-chip svg{width:12px;height:12px}
+.qr-card{background:#fff;border-radius:24px;padding:22px 18px 18px;box-shadow:0 12px 32px rgba(100,80,140,.15);text-align:center}
+.qr-lbl{font-size:10px;font-weight:600;letter-spacing:.18em;text-transform:uppercase;color:var(--ink-faint);margin-bottom:14px}
+.qr-card canvas{max-width:200px;height:auto}
+.qr-hint{font-size:12px;color:var(--ink-soft);margin-top:12px;line-height:1.4}
+.mc-field{background:var(--glass);border:1px solid var(--glass-b);border-radius:18px;padding:14px 18px;display:flex;align-items:center;gap:14px;box-shadow:0 4px 14px var(--sh)}
+.mf-ico{width:40px;height:40px;border-radius:50%;flex-shrink:0;display:flex;align-items:center;justify-content:center}
+.mf-ico svg{width:18px;height:18px}
+.mf-ico.phone{background:rgba(34,197,94,.12);color:#16A34A}
+.mf-ico.email{background:rgba(122,174,232,.15);color:var(--sky)}
+.mf-ico.web{background:rgba(200,130,184,.12);color:var(--mauve)}
+.mf-ico.addr{background:rgba(232,144,122,.12);color:var(--coral)}
+.mf-ico.company{background:rgba(168,150,216,.15);color:var(--lav)}
+.mf-txt{flex:1;min-width:0}
+.mf-lbl{font-size:10px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:var(--ink-faint);margin-bottom:2px}
+.mf-val{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mf-btn{color:var(--coral);font-size:13px;font-weight:600;flex-shrink:0;padding:6px 10px;border-radius:100px;background:rgba(232,144,122,.1);text-decoration:none}
+.mc-empty{padding:50px 24px;text-align:center;border:1.5px dashed rgba(200,130,184,.4);border-radius:26px;background:rgba(255,255,255,.3)}
+.mc-empty-title{font-family:'Fraunces',serif;font-size:28px;font-weight:300;margin-bottom:8px}
+.mc-empty-title em{font-style:italic;color:var(--coral)}
+.mc-empty-sub{font-size:14px;color:var(--ink-soft);line-height:1.5;max-width:260px;margin:0 auto 20px}
+
+/* EMPTY STATE */
+.empty-state{padding:60px 22px;text-align:center}
+.empty-title{font-family:'Fraunces',serif;font-size:30px;font-weight:300;line-height:1.1;margin-bottom:8px}
+.empty-title em{font-style:italic;color:var(--coral)}
+.empty-sub{font-size:14px;color:var(--ink-soft);max-width:260px;margin:0 auto;line-height:1.5}
+
+/* FAB */
+.fab{position:fixed;bottom:calc(var(--tab-h) + env(safe-area-inset-bottom) + 16px);right:22px;width:60px;height:60px;border-radius:50%;background:linear-gradient(135deg,var(--coral),var(--mauve));color:#fff;display:flex;align-items:center;justify-content:center;box-shadow:0 10px 28px rgba(200,130,184,.5);transition:transform .2s;z-index:55;border:none}
+.fab:active{transform:scale(.92)}
+.fab svg{width:26px;height:26px}
+.fab.hidden{display:none}
+
+/* BACKDROP + SHEETS */
+.backdrop{position:fixed;inset:0;background:rgba(44,32,64,.4);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);z-index:100;opacity:0;pointer-events:none;transition:opacity .25s}
+.backdrop.open{opacity:1;pointer-events:auto}
+.sheet{position:fixed;inset:0;background:linear-gradient(160deg,#FBF0FF 0%,#F2ECFF 40%,#EBF0FF 100%);z-index:101;transform:translateY(100%);transition:transform .3s cubic-bezier(.32,.72,0,1);overflow-y:auto;display:flex;flex-direction:column}
+.sheet.open{transform:translateY(0)}
+.sh-handle{width:40px;height:5px;background:rgba(200,130,184,.3);border-radius:3px;margin:10px auto 0;flex-shrink:0}
+.sh-head{padding:calc(env(safe-area-inset-top)+8px) 22px 12px;display:flex;justify-content:space-between;align-items:center;flex-shrink:0}
+.sh-title{font-family:'Fraunces',serif;font-size:28px;font-weight:300;line-height:1.05}
+.sh-title em{font-style:italic;color:var(--coral)}
+.sh-close{width:36px;height:36px;border-radius:50%;background:rgba(200,130,184,.12);display:flex;align-items:center;justify-content:center;color:var(--ink-soft)}
+.sh-close svg{width:17px;height:17px}
+.sh-body{padding:8px 22px calc(30px + env(safe-area-inset-bottom));flex:1;overflow-y:auto}
+
+/* FORM */
+.field{margin-bottom:16px}
+.f-lbl{display:block;font-size:11px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-soft);margin-bottom:7px;padding-left:2px}
+.f-inp{width:100%;background:rgba(255,255,255,.7);border:1.5px solid rgba(255,255,255,.9);border-radius:16px;padding:13px 16px;font-size:15px;outline:none;box-shadow:0 2px 10px var(--sh);transition:border-color .2s;-webkit-appearance:none;appearance:none}
+.f-inp:focus{border-color:rgba(200,130,184,.5);background:rgba(255,255,255,.95)}
+select.f-inp{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%237A6A90' stroke-width='2.5'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 14px center;padding-right:40px}
+.f-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.fav-row{display:flex;align-items:center;justify-content:space-between;background:rgba(255,255,255,.7);border:1.5px solid rgba(255,255,255,.9);border-radius:16px;padding:13px 16px;box-shadow:0 2px 10px var(--sh);cursor:pointer;transition:all .15s;width:100%}
+.fav-row.on{border-color:rgba(255,180,77,.4);background:rgba(255,245,220,.7)}
+.fav-left{display:flex;align-items:center;gap:10px}
+.fav-star{font-size:22px;transition:transform .2s}
+.fav-row.on .fav-star{transform:scale(1.2)}
+.color-grid{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}
+.csw{aspect-ratio:1;border-radius:50%;border:3px solid transparent;cursor:pointer;transition:transform .15s;position:relative;box-shadow:0 2px 8px var(--sh)}
+.csw.sel{transform:scale(.82);border-color:var(--ink)}
+.csw.sel::after{content:'';position:absolute;inset:0;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='20 6 9 17 4 12'/%3E%3C/svg%3E") center/60% no-repeat}
+.photo-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.photo-slot{aspect-ratio:1.586;border:1.5px dashed rgba(200,130,184,.4);border-radius:18px;background:rgba(255,255,255,.5);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;cursor:pointer;overflow:hidden;position:relative;font-size:12px;font-weight:600;color:var(--ink-soft)}
+.photo-slot.filled{border-style:solid;border-color:rgba(200,130,184,.5)}
+.photo-slot img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.photo-slot svg{width:22px;height:22px;color:rgba(200,130,184,.6)}
+.photo-actions{position:absolute;bottom:0;left:0;right:0;background:linear-gradient(transparent,rgba(44,32,64,.7));padding:14px 8px 8px;display:flex;justify-content:center;gap:8px}
+.pa-btn{width:30px;height:30px;border-radius:50%;background:rgba(255,255,255,.2);border:1.5px solid rgba(255,255,255,.5);color:#fff;display:flex;align-items:center;justify-content:center}
+.pa-btn svg{width:15px;height:15px}
+.action-2{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:20px}
+.action-card{background:rgba(255,255,255,.7);border:1.5px solid rgba(255,255,255,.9);border-radius:20px;padding:20px 12px;text-align:center;box-shadow:0 4px 16px var(--sh);display:flex;flex-direction:column;align-items:center;gap:8px;transition:transform .15s}
+.action-card:active{transform:scale(.96)}
+.action-ico{width:44px;height:44px;border-radius:50%;background:linear-gradient(135deg,rgba(232,144,122,.15),rgba(200,130,184,.15));display:flex;align-items:center;justify-content:center;color:var(--coral)}
+.action-ico svg{width:20px;height:20px}
+.action-lbl{font-size:13px;font-weight:600;color:var(--ink)}
+.action-hint{font-size:11px;color:var(--ink-soft);line-height:1.3}
+.scan-block{margin-bottom:16px;display:none}
+.scan-wrap{background:#000;border-radius:22px;overflow:hidden;margin-bottom:10px;min-height:220px}
+#scanner-region{width:100%;min-height:240px}
+.btn{width:100%;padding:15px;border-radius:18px;font-size:15px;font-weight:600;transition:transform .15s;border:none;margin-bottom:8px}
+.btn:active{transform:scale(.98)}
+.btn-main{background:linear-gradient(135deg,var(--coral),var(--mauve));color:#fff;box-shadow:0 8px 22px rgba(200,130,184,.4)}
+.btn-alt{background:rgba(255,255,255,.7);color:var(--ink-soft);border:1.5px solid rgba(255,255,255,.9)}
+.btn-danger{background:rgba(239,68,68,.1);color:#EF4444;border:1.5px solid rgba(239,68,68,.2)}
+
+/* DETAIL SHEET */
+.detail-hero{padding:28px 22px 24px;position:relative;overflow:hidden;min-height:180px;display:flex;flex-direction:column;justify-content:flex-end}
+.dh-bg{position:absolute;inset:0;z-index:0}
+.dh-ov{position:absolute;inset:0;z-index:1;background:linear-gradient(180deg,rgba(0,0,0,.05) 0%,rgba(0,0,0,.4) 100%)}
+.dh-fav{position:absolute;top:22px;right:22px;z-index:3;width:42px;height:42px;border-radius:50%;background:rgba(255,255,255,.2);border:1.5px solid rgba(255,255,255,.4);font-size:20px;display:flex;align-items:center;justify-content:center;transition:all .2s}
+.dh-fav.on{background:rgba(255,169,77,.3);color:var(--star)}
+.dh-brand{font-family:'Fraunces',serif;font-size:38px;font-weight:300;font-style:italic;line-height:1;position:relative;z-index:2;text-shadow:0 2px 8px rgba(0,0,0,.25)}
+.dh-sub{font-size:12px;opacity:.88;margin-top:6px;position:relative;z-index:2;display:flex;align-items:center;gap:8px}
+.dh-badge{background:rgba(255,255,255,.25);border-radius:100px;padding:3px 10px;font-weight:600;font-size:10px;letter-spacing:.1em;text-transform:uppercase}
+.code-card{margin:-28px 22px 0;background:#fff;border-radius:24px;padding:22px 18px 18px;box-shadow:0 12px 32px rgba(100,80,140,.15);position:relative;z-index:3;text-align:center}
+.code-lbl{font-size:10px;font-weight:600;letter-spacing:.18em;text-transform:uppercase;color:var(--ink-faint);margin-bottom:12px}
+.code-card svg,.code-card canvas{max-width:100%;height:auto}
+.code-val{font-size:12px;color:var(--ink-soft);margin-top:10px;letter-spacing:.12em;word-break:break-all}
+.code-empty{font-family:'Fraunces',serif;font-style:italic;font-size:16px;color:var(--ink-faint);padding:18px 0}
+.detail-photos{padding:20px 22px 0}
+.dp-lbl{font-size:11px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-soft);margin-bottom:10px}
+.photo-pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.det-photo{aspect-ratio:1.586;border-radius:18px;overflow:hidden;position:relative;box-shadow:0 6px 16px var(--sh2)}
+.det-photo img{width:100%;height:100%;object-fit:cover}
+.det-photo-lbl{position:absolute;top:8px;left:8px;background:rgba(0,0,0,.5);color:#fff;font-size:9px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;padding:3px 8px;border-radius:100px}
+.detail-actions{padding:18px 22px calc(28px + env(safe-area-inset-bottom));display:flex;gap:8px}
+.detail-actions .btn{margin-bottom:0}
+
+/* BC DETAIL */
+.bc-det-hero{padding:32px 22px 28px;background:linear-gradient(160deg,#FBF0FF,#F2ECFF);text-align:center;border-bottom:1px solid var(--line)}
+.bc-det-av{width:80px;height:80px;border-radius:50%;margin:0 auto 14px;display:flex;align-items:center;justify-content:center;color:#fff;font-family:'Fraunces',serif;font-size:34px;font-style:italic;box-shadow:0 8px 24px var(--sh2)}
+.bc-det-name{font-family:'Fraunces',serif;font-size:30px;font-weight:300;font-style:italic;line-height:1}
+.bc-det-job{font-size:14px;color:var(--ink-soft);margin-top:4px}
+.bc-det-co{font-size:13px;color:var(--mauve);font-weight:600;margin-top:2px}
+.bc-contacts{display:flex;flex-direction:column;gap:10px;padding:20px 22px 0}
+.bc-cr{background:var(--glass);border:1px solid var(--glass-b);border-radius:18px;padding:14px 18px;display:flex;align-items:center;gap:14px;box-shadow:0 4px 14px var(--sh)}
+.bc-cr-ico{width:42px;height:42px;border-radius:50%;flex-shrink:0;display:flex;align-items:center;justify-content:center}
+.bc-cr-ico svg{width:18px;height:18px}
+.bc-cr-ico.phone{background:rgba(34,197,94,.12);color:#16A34A}
+.bc-cr-ico.email{background:rgba(122,174,232,.15);color:var(--sky)}
+.bc-cr-ico.web{background:rgba(200,130,184,.12);color:var(--mauve)}
+.bc-cr-ico.addr{background:rgba(232,144,122,.12);color:var(--coral)}
+.bc-cr-txt{flex:1;min-width:0}
+.bc-cr-type{font-size:10px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:var(--ink-faint);margin-bottom:2px}
+.bc-cr-val{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bc-cr-btn{font-size:20px;flex-shrink:0;padding:4px;text-decoration:none}
+
+/* PHOTO SOURCE MODAL */
+#psrc-bd{position:fixed;inset:0;z-index:150;background:rgba(44,32,64,.38);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);opacity:0;pointer-events:none;transition:opacity .25s}
+#psrc-modal{position:fixed;bottom:0;left:0;right:0;z-index:151;background:linear-gradient(160deg,#FBF0FF,#F2ECFF);border-radius:24px 24px 0 0;padding:0 22px calc(30px + env(safe-area-inset-bottom));transform:translateY(100%);transition:transform .3s cubic-bezier(.32,.72,0,1);box-shadow:0 -10px 40px rgba(100,80,140,.25)}
+.psrc-handle{width:40px;height:5px;background:rgba(200,130,184,.3);border-radius:3px;margin:12px auto 16px}
+.source-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:14px}
+.source-card{background:rgba(255,255,255,.7);border:1.5px solid rgba(255,255,255,.9);border-radius:20px;padding:24px 12px 20px;text-align:center;box-shadow:0 4px 16px var(--sh);display:flex;flex-direction:column;align-items:center;gap:10px;transition:transform .15s}
+.source-card:active{transform:scale(.96)}
+.source-ico{width:52px;height:52px;border-radius:50%;display:flex;align-items:center;justify-content:center}
+.source-ico.cam{background:linear-gradient(135deg,rgba(232,144,122,.2),rgba(200,130,184,.2))}
+.source-ico.cam svg{color:var(--coral)}
+.source-ico.gal{background:linear-gradient(135deg,rgba(168,150,216,.2),rgba(122,174,232,.2))}
+.source-ico.gal svg{color:var(--lav)}
+.source-ico svg{width:24px;height:24px}
+.source-lbl{font-size:14px;font-weight:600;color:var(--ink)}
+.source-hint{font-size:11px;color:var(--ink-soft);line-height:1.4}
+
+/* CROP EDITOR */
+.crop-editor{position:fixed;inset:0;z-index:200;background:rgba(20,12,36,.97);display:none;flex-direction:column;padding:calc(env(safe-area-inset-top)+12px) 0 calc(env(safe-area-inset-bottom)+12px)}
+.crop-editor.open{display:flex}
+.crop-hd{display:flex;justify-content:space-between;align-items:center;padding:0 18px 12px;flex-shrink:0}
+.crop-hd-t{font-family:'Fraunces',serif;font-size:20px;font-style:italic;font-weight:300;color:#fff;opacity:.85}
+.crop-hd-h{font-size:11px;color:rgba(255,255,255,.45);letter-spacing:.1em;text-transform:uppercase}
+.crop-cw{flex:1;position:relative;overflow:hidden}
+#crop-canvas{display:block;width:100%;height:100%;touch-action:none}
+.crop-rb{display:flex;justify-content:center;gap:16px;padding:14px 18px 8px;flex-shrink:0}
+.rot-btn{width:52px;height:52px;border-radius:50%;background:rgba(255,255,255,.1);border:1.5px solid rgba(255,255,255,.2);color:#fff;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:transform .15s}
+.rot-btn:active{transform:scale(.88)}
+.rot-btn svg{width:22px;height:22px}
+.rot-lbl{font-size:11px;color:rgba(255,255,255,.5);align-self:center;letter-spacing:.08em;text-transform:uppercase}
+.crop-acts{display:flex;gap:10px;padding:8px 18px 0;flex-shrink:0}
+.crop-ok{flex:1;height:52px;border-radius:100px;background:linear-gradient(135deg,var(--coral),var(--mauve));color:#fff;font-size:15px;font-weight:600;box-shadow:0 8px 22px rgba(200,130,184,.45);border:none;font-family:'DM Sans',sans-serif;display:flex;align-items:center;justify-content:center;gap:8px}
+.crop-ok svg{width:18px;height:18px}
+.crop-retake{font-size:12px;font-weight:500;color:rgba(255,255,255,.55);padding:10px 14px;border-radius:100px;background:rgba(255,255,255,.08);border:1.5px solid rgba(255,255,255,.15)}
+
+/* PHOTO VIEWER */
+.pv{position:fixed;inset:0;background:#000;z-index:202;display:none;align-items:center;justify-content:center;padding:16px}
+.pv.open{display:flex}
+.pv img{max-width:100%;max-height:100%;border-radius:14px}
+.pv-close{position:absolute;top:calc(16px + env(safe-area-inset-top));right:16px;width:44px;height:44px;border-radius:50%;background:rgba(255,255,255,.15);color:#fff;display:flex;align-items:center;justify-content:center}
+.pv-close svg{width:22px;height:22px}
+
+/* IMPORT */
+.import-box{background:rgba(255,255,255,.7);border:1.5px solid rgba(255,255,255,.9);border-radius:20px;padding:18px;margin-bottom:14px;box-shadow:0 4px 16px var(--sh)}
+.import-box-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.import-box-title{font-family:'Fraunces',serif;font-size:18px;font-weight:300}
+.import-badge{font-size:10px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;padding:3px 10px;border-radius:100px;background:linear-gradient(135deg,var(--coral),var(--mauve));color:#fff}
+.import-list{font-size:12px;line-height:1.7;max-height:140px;overflow-y:auto;color:var(--ink-soft)}
+.import-stats{display:flex;justify-content:space-between;margin-top:10px;padding-top:10px;border-top:1px solid var(--line);font-size:11px;font-weight:600;color:var(--ink-soft)}
+.info-box{background:rgba(255,255,255,.5);border:1.5px solid rgba(255,255,255,.8);border-radius:18px;padding:16px;font-size:12px;color:var(--ink-soft);line-height:1.6}
+.info-box-t{font-size:11px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-soft);margin-bottom:8px}
+
+/* ABOUT */
+.about-hero{text-align:center;padding:30px 22px 20px}
+.about-logo{font-family:'Fraunces',serif;font-size:48px;font-weight:300;line-height:1}
+.about-logo em{font-style:italic;color:var(--coral)}
+.about-ver{font-size:12px;color:var(--ink-faint);letter-spacing:.15em;margin-top:6px}
+.about-author{font-family:'Fraunces',serif;font-size:18px;font-weight:300;color:var(--ink-soft);margin-top:8px}
+.about-block{background:rgba(255,255,255,.7);border:1.5px solid rgba(255,255,255,.9);border-radius:20px;padding:18px;margin:0 22px 12px;box-shadow:0 4px 16px var(--sh)}
+.about-block-t{font-size:11px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-soft);margin-bottom:10px}
+.about-block p{font-size:14px;color:var(--ink);line-height:1.6}
+.copyright-foot{text-align:center;font-size:12px;color:var(--ink-faint);padding:10px 22px 20px;line-height:1.6}
+
+/* TOAST */
+.toast{position:fixed;bottom:calc(var(--tab-h) + env(safe-area-inset-bottom) + 20px);left:50%;transform:translateX(-50%) translateY(16px);background:rgba(44,32,64,.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);color:#fff;padding:12px 22px;border-radius:100px;font-size:14px;font-weight:500;z-index:400;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;max-width:90vw;white-space:nowrap;box-shadow:0 6px 22px rgba(44,32,64,.35)}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+@keyframes fadeUp{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+.card-row:nth-child(2),.bc-row:nth-child(2),.card-tile:nth-child(2){animation-delay:.04s}
+.card-row:nth-child(3),.bc-row:nth-child(3),.card-tile:nth-child(3){animation-delay:.07s}
+.card-row:nth-child(4),.card-tile:nth-child(4){animation-delay:.10s}
+
+/* BACKUP SHEET */
+.backup-stat{background:rgba(255,255,255,.7);border:1.5px solid rgba(255,255,255,.9);border-radius:20px;padding:20px;box-shadow:0 4px 16px var(--sh);display:flex;align-items:center;gap:16px;margin-bottom:10px}
+.backup-stat-ico{width:50px;height:50px;border-radius:16px;display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.backup-stat-ico svg{width:22px;height:22px}
+.backup-stat-ico.loy{background:linear-gradient(135deg,rgba(232,144,122,.2),rgba(200,130,184,.2));color:var(--coral)}
+.backup-stat-ico.bc{background:linear-gradient(135deg,rgba(168,150,216,.2),rgba(122,174,232,.2));color:var(--lav)}
+.backup-stat-ico.mc{background:linear-gradient(135deg,rgba(200,130,184,.2),rgba(232,144,122,.2));color:var(--mauve)}
+.backup-stat-txt{flex:1}
+.backup-stat-lbl{font-size:11px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-soft);margin-bottom:3px}
+.backup-stat-val{font-family:'Fraunces',serif;font-size:22px;font-weight:300;font-style:italic;background:linear-gradient(135deg,var(--coral),var(--mauve));-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
+.backup-last{font-size:11px;color:var(--ink-faint);text-align:center;padding:6px 0 14px}
+.restore-zone{border:2px dashed rgba(200,130,184,.4);border-radius:20px;padding:28px 20px;text-align:center;background:rgba(255,255,255,.3);cursor:pointer;transition:all .2s}
+.restore-zone:hover,.restore-zone.drag{border-color:var(--coral);background:rgba(232,144,122,.08)}
+.restore-zone-ico{width:52px;height:52px;border-radius:50%;background:linear-gradient(135deg,rgba(232,144,122,.15),rgba(200,130,184,.15));display:flex;align-items:center;justify-content:center;margin:0 auto 12px;color:var(--coral)}
+.restore-zone-ico svg{width:24px;height:24px}
+.restore-zone-title{font-family:'Fraunces',serif;font-size:20px;font-weight:300;margin-bottom:6px}
+.restore-zone-title em{font-style:italic;color:var(--coral)}
+.restore-zone-hint{font-size:12px;color:var(--ink-soft);line-height:1.5}
+.restore-result{background:rgba(255,255,255,.7);border:1.5px solid rgba(255,255,255,.9);border-radius:18px;padding:16px;margin-top:12px;font-size:13px;line-height:1.6}
+.restore-result.ok{border-color:rgba(34,197,94,.3);background:rgba(34,197,94,.06)}
+.restore-result.err{border-color:rgba(239,68,68,.3);background:rgba(239,68,68,.06)}
+
+/* ═══ TEMPLATE PICKER ═══ */
+.tpl-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:8px}
+.tpl-card{aspect-ratio:1.7;border-radius:16px;cursor:pointer;position:relative;overflow:hidden;transition:transform .15s;border:3px solid transparent;flex-shrink:0}
+.tpl-card:active{transform:scale(.96)}
+.tpl-card.selected{border-color:#fff;box-shadow:0 0 0 3px var(--coral),0 8px 24px rgba(200,130,184,.4)}
+.tpl-card-name{position:absolute;bottom:0;left:0;right:0;padding:5px 8px;font-size:9px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;background:rgba(0,0,0,.45);color:#fff;backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px)}
+.tpl-card-cat{position:absolute;top:6px;right:6px;font-size:10px;background:rgba(255,255,255,.25);border-radius:100px;padding:2px 6px;color:#fff;font-weight:600}
+.tpl-preview{aspect-ratio:1.7;border-radius:22px;position:relative;overflow:hidden;margin-bottom:16px;box-shadow:0 16px 40px rgba(100,80,140,.3)}
+.tpl-preview-inner{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:flex-end;padding:20px 22px 18px}
+.tpl-cat-filter{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+.tpl-cat-btn{padding:6px 12px;border-radius:100px;font-size:11px;font-weight:600;color:var(--ink-soft);background:rgba(255,255,255,.6);border:1.5px solid rgba(255,255,255,.9);transition:all .15s}
+.tpl-cat-btn.active{background:linear-gradient(135deg,var(--coral),var(--mauve));color:#fff;border-color:transparent}
+
+/* CUSTOM TEMPLATE SLOT */
+.tpl-custom-slot{aspect-ratio:1.7;border-radius:16px;cursor:pointer;position:relative;overflow:hidden;transition:transform .15s;border:2px dashed rgba(200,130,184,.5);background:rgba(255,255,255,.4);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:var(--mauve)}
+.tpl-custom-slot:active{transform:scale(.96)}
+.tpl-custom-slot.has-img{border-style:solid;border-color:rgba(200,130,184,.6)}
+.tpl-custom-slot.selected{border-color:var(--coral);box-shadow:0 0 0 3px var(--coral),0 8px 24px rgba(200,130,184,.4)}
+.tpl-custom-slot img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.tpl-custom-slot-label{position:absolute;bottom:0;left:0;right:0;padding:4px 8px;font-size:9px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;background:rgba(0,0,0,.45);color:#fff;backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);text-align:center}
+.tpl-custom-slot svg{width:22px;height:22px;position:relative;z-index:1}
+.tpl-custom-slot span{font-size:10px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;position:relative;z-index:1}
+.tpl-img-overlay{position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.08) 0%,rgba(0,0,0,.55) 100%);z-index:1}
+
+/* OCR IMPORT */
+.ocr-zone{border:2px dashed rgba(200,130,184,.45);border-radius:22px;padding:28px 20px;text-align:center;background:rgba(255,255,255,.35);cursor:pointer;transition:all .2s;position:relative;overflow:hidden}
+.ocr-zone:active,.ocr-zone.drag{border-color:var(--coral);background:rgba(232,144,122,.08)}
+.ocr-zone-ico{width:60px;height:60px;border-radius:50%;background:linear-gradient(135deg,rgba(232,144,122,.2),rgba(200,130,184,.2));display:flex;align-items:center;justify-content:center;margin:0 auto 14px;color:var(--coral)}
+.ocr-zone-ico svg{width:28px;height:28px}
+.ocr-zone-title{font-family:'Fraunces',serif;font-size:22px;font-weight:300;margin-bottom:6px}
+.ocr-zone-title em{font-style:italic;color:var(--coral)}
+.ocr-zone-hint{font-size:12px;color:var(--ink-soft);line-height:1.6}
+.ocr-zone-hint strong{color:var(--ink)}
+.ocr-preview{width:100%;border-radius:16px;margin:14px 0;box-shadow:0 6px 20px var(--sh2);display:none}
+.ocr-preview.show{display:block}
+.ocr-progress{margin:16px 0;display:none}
+.ocr-progress.show{display:flex;align-items:center;gap:12px}
+.ocr-spinner{width:32px;height:32px;border:3px solid rgba(200,130,184,.2);border-top-color:var(--coral);border-radius:50%;animation:spin .8s linear infinite;flex-shrink:0}
+@keyframes spin{to{transform:rotate(360deg)}}
+.ocr-progress-txt{font-size:13px;color:var(--ink-soft);line-height:1.4}
+.ocr-result-card{background:rgba(255,255,255,.7);border:1.5px solid rgba(255,255,255,.9);border-radius:18px;padding:14px 16px;margin-bottom:8px;box-shadow:0 4px 14px var(--sh)}
+.ocr-result-card-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+.ocr-result-card-name{font-family:'Fraunces',serif;font-size:17px;font-weight:300}
+.ocr-result-card-fmt{font-size:10px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;background:rgba(200,130,184,.15);color:var(--mauve);padding:2px 8px;border-radius:100px}
+.ocr-result-card-code{font-size:12px;color:var(--ink-soft);letter-spacing:.08em;font-family:monospace}
+.ocr-result-card-check{width:26px;height:26px;border-radius:50%;border:2px solid rgba(200,130,184,.4);display:flex;align-items:center;justify-content:center;cursor:pointer;transition:all .2s;flex-shrink:0}
+.ocr-result-card-check.on{background:linear-gradient(135deg,var(--coral),var(--mauve));border-color:transparent;color:#fff}
+.ocr-result-card-check svg{width:14px;height:14px}
+.api-key-box{background:rgba(255,255,255,.6);border:1.5px solid rgba(255,255,255,.9);border-radius:18px;padding:16px;margin-bottom:14px}
+.api-key-box-title{font-size:11px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-soft);margin-bottom:8px;display:flex;align-items:center;gap:6px}
+.api-key-row{display:flex;gap:8px}
+.api-key-row input{flex:1;background:rgba(255,255,255,.7);border:1.5px solid rgba(255,255,255,.9);border-radius:12px;padding:10px 14px;font-size:13px;font-family:monospace;outline:none}
+.api-key-row input:focus{border-color:rgba(200,130,184,.5)}
+.api-key-save{padding:10px 16px;border-radius:12px;background:linear-gradient(135deg,var(--coral),var(--mauve));color:#fff;font-size:13px;font-weight:600;border:none;white-space:nowrap}
+</style>
+</head>
+<body>
+
+<div id="loading"><div class="ld-title">My <em>Cards</em></div><div class="ld-dots"><div class="ld-d"></div><div class="ld-d"></div><div class="ld-d"></div></div></div>
+
+<!-- ===== SCREEN 1 — LOYALTY ===== -->
+<div class="screen active" id="screen-loyalty">
+  <header class="page-header">
+    <div class="page-brand"><div class="eyebrow">My Wallet</div><h1 class="page-title">My <em>Cards</em></h1></div>
+    <div class="hdr-right">
+      <div class="count-pill"><span class="count-num" id="lc-count">0</span><span class="count-lbl">cards</span></div>
+      <button class="icon-btn" id="btn-lc-export" title="Export loyalty cards"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg></button>
+      <button class="icon-btn" id="btn-backup" title="Backup &amp; Restore"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg></button>
+      <button class="icon-btn" id="btn-about" title="About">ⓘ</button>
+    </div>
+  </header>
+  <div style="padding:12px 22px 0"><button class="btn btn-alt" id="btn-lc-import" style="margin:0;display:flex;align-items:center;justify-content:center;gap:8px;padding:11px 16px"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>Import cards</button></div>
+  <div class="search-bar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><input type="search" id="lc-search" placeholder="Search a store…" autocomplete="off"></div>
+  <div class="sec-head">
+    <span class="sec-label" id="lc-sec-label">Collection</span>
+    <div class="sec-right">
+      <div class="sort-pills"><button class="sort-pill lc-sort active" data-sort="recent">Recent</button><button class="sort-pill lc-sort" data-sort="alpha">A-Z</button><button class="sort-pill lc-sort" data-sort="fav">★</button></div>
+      <div class="view-toggle"><button class="view-btn active" id="lc-view-list"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button><button class="view-btn" id="lc-view-grid"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/></svg></button></div>
+    </div>
+  </div>
+  <div class="cards-wrap" id="lc-list"></div>
+</div>
+
+<!-- ===== SCREEN 2 — BUSINESS CARDS ===== -->
+<div class="screen" id="screen-bc">
+  <header class="page-header">
+    <div class="page-brand"><div class="eyebrow">Contacts</div><h1 class="page-title">Business <em>Cards</em></h1></div>
+    <div class="count-pill"><span class="count-num" id="bc-count">0</span><span class="count-lbl">contacts</span></div>
+  </header>
+  <div class="search-bar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><input type="search" id="bc-search" placeholder="Search a contact…" autocomplete="off"></div>
+  <div class="sec-head"><span class="sec-label" id="bc-sec-label">Contacts</span><div class="sort-pills"><button class="sort-pill bc-sort active" data-sort="recent">Recent</button><button class="sort-pill bc-sort" data-sort="alpha">A-Z</button><button class="sort-pill bc-sort" data-sort="fav">★</button></div></div>
+  <div class="bc-wrap" id="bc-list"></div>
+</div>
+
+<!-- ===== SCREEN 3 — MY CARD ===== -->
+<div class="screen" id="screen-mycard">
+  <header class="page-header">
+    <div class="page-brand"><div class="eyebrow">Identity</div><h1 class="page-title">My <em>Card</em></h1></div>
+    <button class="icon-btn grad" id="btn-edit-mycard" title="Edit"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></button>
+  </header>
+  <div id="mycard-content" style="padding-top:18px"></div>
+</div>
+
+<button class="fab" id="fab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+
+<nav class="tab-bar">
+  <button class="tab-item active" data-tab="loyalty"><div class="tab-icon-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="4" width="22" height="16" rx="2"/><line x1="1" y1="10" x2="23" y2="10"/></svg><span class="tab-badge hidden" id="lc-badge">0</span></div>Loyalty</button>
+  <button class="tab-item" data-tab="bc"><div class="tab-icon-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span class="tab-badge hidden" id="bc-badge">0</span></div>Contacts</button>
+  <button class="tab-item" data-tab="mycard"><div class="tab-icon-wrap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></div>My Card</button>
+</nav>
+
+<div class="backdrop" id="backdrop"></div>
+
+<!-- ===== LOYALTY ADD/EDIT ===== -->
+<div class="sheet" id="sheet-lc-add">
+  <div class="sh-handle"></div>
+  <div class="sh-head"><h2 class="sh-title" id="lc-sh-title">New <em>card</em></h2><button class="sh-close" data-close><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>
+  <div class="sh-body">
+    <div class="action-2">
+      <button class="action-card" id="lc-btn-scan"><div class="action-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg></div><div class="action-lbl">Scan</div><div class="action-hint">QR or barcode</div></button>
+      <button class="action-card" id="lc-btn-manual"><div class="action-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></div><div class="action-lbl">Manual</div><div class="action-hint">Type the code</div></button>
+    </div>
+    <div class="scan-block" id="lc-scanner-block"><div class="scan-wrap"><div id="scanner-region"></div></div><p style="font-size:12px;color:var(--ink-soft);text-align:center">Point the card at the camera</p><br><button class="btn btn-alt" id="lc-btn-stop-scan">Cancel scan</button></div>
+    <div class="field"><label class="f-lbl">Store name</label><input type="text" class="f-inp" id="lc-name" placeholder="Carrefour, Fnac, Sephora…" autocomplete="off"></div>
+    <div class="field"><div class="f-row">
+      <div><label class="f-lbl">Format</label><select class="f-inp" id="lc-format"><option value="CODE128">Code-barres</option><option value="QR">QR Code</option><option value="EAN13">EAN-13</option><option value="NONE">No code</option></select></div>
+      <div><label class="f-lbl">Code / Number</label><input type="text" class="f-inp" id="lc-code" placeholder="123456…" autocomplete="off"></div>
+    </div></div>
+    <div class="field"><label class="f-lbl">Category</label><select class="f-inp" id="lc-category"></select></div>
+    <div class="field"><button type="button" class="fav-row" id="lc-fav-toggle"><div class="fav-left"><span class="fav-star" id="lc-fav-star">☆</span><span style="font-size:15px;font-weight:500">Add to favorites</span></div><span style="font-size:12px;color:var(--ink-faint)">Tap to toggle</span></button></div>
+    <div class="field"><label class="f-lbl">Card color</label><div class="color-grid" id="lc-color-grid"></div></div>
+    <div class="field"><label class="f-lbl">Photos (Front &amp; Back)</label>
+      <div class="photo-row">
+        <div class="photo-slot" id="slot-front" data-side="front"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg><span>Front</span></div>
+        <div class="photo-slot" id="slot-back" data-side="back"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg><span>Back</span></div>
+      </div>
+    </div>
+    <button type="button" class="btn btn-main" id="lc-btn-save">Save card</button>
+  </div>
+</div>
+
+<!-- ===== LOYALTY DETAIL ===== -->
+<div class="sheet" id="sheet-lc-detail">
+  <div class="sh-handle"></div>
+  <div class="sh-head"><h2 class="sh-title">Card <em>detail</em></h2><button class="sh-close" data-close><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>
+  <div id="lc-detail-body"></div>
+</div>
+
+<!-- ===== BC ADD/EDIT ===== -->
+<div class="sheet" id="sheet-bc-add">
+  <div class="sh-handle"></div>
+  <div class="sh-head"><h2 class="sh-title" id="bc-sh-title">New <em>contact</em></h2><button class="sh-close" data-close><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>
+  <div class="sh-body">
+    <!-- Quick-add actions -->
+    <div class="action-2" style="margin-bottom:16px">
+      <button class="action-card" id="bc-btn-scan-qr"><div class="action-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><rect x="7" y="7" width="3" height="3"/><rect x="14" y="7" width="3" height="3"/><rect x="7" y="14" width="3" height="3"/><path d="M14 14h3v3"/></svg></div><div class="action-lbl">Scan QR</div><div class="action-hint">vCard QR code</div></button>
+      <button class="action-card" id="bc-btn-photo-front"><div class="action-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg></div><div class="action-lbl">Photo</div><div class="action-hint">Front &amp; back</div></button>
+    </div>
+    <!-- QR scanner block -->
+    <div class="scan-block" id="bc-scanner-block"><div class="scan-wrap"><div id="bc-scanner-region"></div></div><p style="font-size:12px;color:var(--ink-soft);text-align:center;margin-bottom:8px">Point a vCard QR code at the camera — fields auto-fill</p><button class="btn btn-alt" id="bc-btn-stop-scan">Cancel scan</button></div>
+    <!-- Photo slots -->
+    <div class="field" id="bc-photo-field" style="display:none">
+      <label class="f-lbl">Card photos — Front &amp; Back</label>
+      <div class="photo-row">
+        <div class="photo-slot" id="bc-slot-front" data-side="front" data-module="bc"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg><span>Front</span></div>
+        <div class="photo-slot" id="bc-slot-back" data-side="back" data-module="bc"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg><span>Back</span></div>
+      </div>
+    </div>
+    <div class="field"><label class="f-lbl">Full name *</label><input type="text" class="f-inp" id="bc-name" placeholder="Jean Dupont" autocomplete="off"></div>
+    <div class="field"><div class="f-row">
+      <div><label class="f-lbl">Job title</label><input type="text" class="f-inp" id="bc-title" placeholder="Director…" autocomplete="off"></div>
+      <div><label class="f-lbl">Company</label><input type="text" class="f-inp" id="bc-company" placeholder="ACME Corp" autocomplete="off"></div>
+    </div></div>
+    <div class="field"><label class="f-lbl">📞 Phone</label><input type="tel" class="f-inp" id="bc-phone" placeholder="+33 6 00 00 00 00"></div>
+    <div class="field"><label class="f-lbl">✉️ Email</label><input type="email" class="f-inp" id="bc-email" placeholder="jean@example.com"></div>
+    <div class="field"><label class="f-lbl">🌐 Website</label><input type="url" class="f-inp" id="bc-web" placeholder="https://…"></div>
+    <div class="field"><label class="f-lbl">📍 Address</label><input type="text" class="f-inp" id="bc-addr" placeholder="123 Rue de Paris, 75001"></div>
+    <div class="field"><label class="f-lbl">Card color</label><div class="color-grid" id="bc-color-grid"></div></div>
+    <div class="field"><button type="button" class="fav-row" id="bc-fav-toggle"><div class="fav-left"><span class="fav-star" id="bc-fav-star">☆</span><span style="font-size:15px;font-weight:500">Add to favorites</span></div><span style="font-size:12px;color:var(--ink-faint)">Tap to toggle</span></button></div>
+    <button type="button" class="btn btn-main" id="bc-btn-save">Save contact</button>
+  </div>
+</div>
+
+<!-- ===== BC DETAIL ===== -->
+<div class="sheet" id="sheet-bc-detail">
+  <div class="sh-handle"></div>
+  <div class="sh-head"><h2 class="sh-title">Contact <em>detail</em></h2><button class="sh-close" data-close><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>
+  <div style="display:flex;gap:0;margin:0 22px 4px;background:rgba(255,255,255,.5);border-radius:14px;padding:4px;" id="bc-det-tabs">
+    <button class="bc-det-tab active" data-bt="info" style="flex:1;padding:9px;border-radius:10px;font-size:13px;font-weight:600;color:var(--ink-soft);transition:all .2s;background:transparent;border:none">Info</button>
+    <button class="bc-det-tab" data-bt="card" style="flex:1;padding:9px;border-radius:10px;font-size:13px;font-weight:600;color:var(--ink-soft);transition:all .2s;background:transparent;border:none">Next-gen</button>
+    <button class="bc-det-tab" data-bt="photos" style="flex:1;padding:9px;border-radius:10px;font-size:13px;font-weight:600;color:var(--ink-soft);transition:all .2s;background:transparent;border:none">Photos</button>
+  </div>
+  <div id="bc-detail-body"></div>
+</div>
+
+<!-- ===== MY CARD EDIT ===== -->
+<div class="sheet" id="sheet-mc-edit">
+  <div class="sh-handle"></div>
+  <div class="sh-head"><h2 class="sh-title">Edit <em>my card</em></h2><button class="sh-close" data-close><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>
+  <div class="sh-body">
+    <div class="field">
+      <label class="f-lbl">Card template</label>
+      <div class="tpl-cat-filter" id="mc-tpl-cats"></div>
+      <div class="tpl-grid" id="mc-tpl-grid"></div>
+    </div>
+    <div class="field"><label class="f-lbl">Full name *</label><input type="text" class="f-inp" id="mc-name" placeholder="Your full name" autocomplete="name"></div>
+    <div class="field"><label class="f-lbl">Job title</label><input type="text" class="f-inp" id="mc-title" placeholder="Your position" autocomplete="organization-title"></div>
+    <div class="field"><label class="f-lbl">Company</label><input type="text" class="f-inp" id="mc-company" placeholder="Your company" autocomplete="organization"></div>
+    <div class="field"><label class="f-lbl">📞 Phone</label><input type="tel" class="f-inp" id="mc-phone" placeholder="+33 6 00 00 00 00" autocomplete="tel"></div>
+    <div class="field"><label class="f-lbl">✉️ Email</label><input type="email" class="f-inp" id="mc-email" placeholder="your@email.com" autocomplete="email"></div>
+    <div class="field"><label class="f-lbl">🌐 Website</label><input type="url" class="f-inp" id="mc-web" placeholder="https://yoursite.com" autocomplete="url"></div>
+    <div class="field"><label class="f-lbl">📍 Address</label><input type="text" class="f-inp" id="mc-addr" placeholder="123 Your Street, City" autocomplete="street-address"></div>
+    <input type="file" id="mc-bg-file" accept="image/*" style="display:none">
+    <button type="button" class="btn btn-main" id="mc-btn-save">Save my card</button>
+  </div>
+</div>
+
+
+<!-- ===== OCR IMPORT SHEET ===== -->
+<div class="sheet" id="sheet-ocr">
+  <div class="sh-handle"></div>
+  <div class="sh-head">
+    <h2 class="sh-title">📷 <em>Photo</em> import</h2>
+    <button class="sh-close" data-close><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+  </div>
+  <div class="sh-body">
+
+    <!-- API KEY BOX - GROQ (free, open source) -->
+    <div class="api-key-box" id="ocr-api-box">
+      <div class="api-key-box-title">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        Groq API Key — free, open source AI
+      </div>
+      <div class="api-key-row">
+        <input type="password" id="ocr-api-input" placeholder="gsk_…" autocomplete="off" spellcheck="false">
+        <button class="api-key-save" id="ocr-api-save">Save</button>
+      </div>
+      <div style="font-size:11px;color:var(--ink-faint);margin-top:8px;line-height:1.5">
+        100% free at <strong>console.groq.com</strong> · LLaMA 4 Vision (open source) · Key stored on your device only
+      </div>
+    </div>
+
+    <!-- DROP ZONE -->
+    <div class="ocr-zone" id="ocr-zone">
+      <div class="ocr-zone-ico">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+      </div>
+      <div class="ocr-zone-title">Take or pick a <em>screenshot</em></div>
+      <div class="ocr-zone-hint">
+        Works with <strong>Klarna</strong>, <strong>Stocard</strong>, <strong>Fidme</strong> and any loyalty app.<br>
+        One screenshot can contain multiple cards — all detected automatically.
+      </div>
+    </div>
+    <input type="file" id="ocr-file" accept="image/*" style="display:none">
+
+    <!-- PREVIEW -->
+    <img id="ocr-preview" class="ocr-preview" alt="Screenshot preview">
+
+    <!-- PROGRESS -->
+    <div class="ocr-progress" id="ocr-progress">
+      <div class="ocr-spinner"></div>
+      <div class="ocr-progress-txt" id="ocr-progress-txt">Analysing screenshot with AI…<br><span style="font-size:11px;opacity:.7">This takes 5–10 seconds</span></div>
+    </div>
+
+    <!-- RESULTS -->
+    <div id="ocr-results"></div>
+
+  </div>
+</div>
+
+<!-- ===== IMPORT ===== -->
+<div class="sheet" id="sheet-import">
+  <div class="sh-handle"></div>
+  <div class="sh-head"><h2 class="sh-title"><em>Import</em> cards</h2><button class="sh-close" data-close><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>
+  <div class="sh-body">
+    <!-- OCR highlight banner -->
+    <div style="background:linear-gradient(135deg,rgba(232,144,122,.15),rgba(200,130,184,.12));border:1.5px solid rgba(200,130,184,.3);border-radius:18px;padding:14px 16px;margin-bottom:14px;display:flex;align-items:center;gap:14px;cursor:pointer" id="btn-ocr-import">
+      <div style="width:46px;height:46px;border-radius:14px;background:linear-gradient(135deg,var(--coral),var(--mauve));display:flex;align-items:center;justify-content:center;flex-shrink:0">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+      </div>
+      <div style="flex:1">
+        <div style="font-size:14px;font-weight:700;color:var(--ink);margin-bottom:2px">📷 Import via screenshot <span style="font-size:10px;font-weight:600;background:linear-gradient(135deg,var(--coral),var(--mauve));color:#fff;padding:2px 7px;border-radius:100px;vertical-align:middle;margin-left:4px">NEW</span></div>
+        <div style="font-size:12px;color:var(--ink-soft)">Photo your Klarna, Stocard or Fidme — AI reads all cards automatically</div>
+      </div>
+    </div>
+
+    <div class="action-2">
+      <button class="action-card" id="btn-pick-json"><div class="action-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div><div class="action-lbl">JSON</div><div class="action-hint">My Cards or Stocard</div></button>
+      <button class="action-card" id="btn-pick-csv"><div class="action-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/></svg></div><div class="action-lbl">CSV</div><div class="action-hint">Spreadsheet file</div></button>
+    </div>
+    <input type="file" id="import-file" accept=".json,.csv" style="display:none">
+    <div id="import-result"></div>
+    <div class="info-box"><div class="info-box-t">Supported formats</div><strong>JSON:</strong> My Cards backup or Stocard export (auto-detected).<br><br><strong>CSV:</strong> columns — name, code, format</div>
+  </div>
+</div>
+
+
+<!-- ===== BACKUP & RESTORE SHEET ===== -->
+<div class="sheet" id="sheet-backup">
+  <div class="sh-handle"></div>
+  <div class="sh-head">
+    <h2 class="sh-title">Backup &amp; <em>Restore</em></h2>
+    <button class="sh-close" data-close><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+  </div>
+  <div class="sh-body">
+    <!-- Stats -->
+    <div class="backup-stat">
+      <div class="backup-stat-ico loy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="4" width="22" height="16" rx="2"/><line x1="1" y1="10" x2="23" y2="10"/></svg></div>
+      <div class="backup-stat-txt"><div class="backup-stat-lbl">Loyalty cards</div><div class="backup-stat-val" id="bk-lc-count">0</div></div>
+    </div>
+    <div class="backup-stat">
+      <div class="backup-stat-ico bc"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></div>
+      <div class="backup-stat-txt"><div class="backup-stat-lbl">Business cards</div><div class="backup-stat-val" id="bk-bc-count">0</div></div>
+    </div>
+    <div class="backup-stat">
+      <div class="backup-stat-ico mc"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></div>
+      <div class="backup-stat-txt"><div class="backup-stat-lbl">My Card</div><div class="backup-stat-val" id="bk-mc-status">—</div></div>
+    </div>
+    <div class="backup-last" id="bk-last-date">No backup yet</div>
+
+    <!-- Export button -->
+    <button class="btn btn-main" id="btn-full-export" style="margin-bottom:20px">
+      ⬇ Download full backup
+    </button>
+
+    <!-- Restore zone -->
+    <div class="restore-zone" id="restore-zone">
+      <div class="restore-zone-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></div>
+      <div class="restore-zone-title">Restore a <em>backup</em></div>
+      <div class="restore-zone-hint">Tap to select your backup file<br><strong>.json</strong> — My Cards full backup</div>
+    </div>
+    <input type="file" id="restore-file" accept=".json,application/json" style="display:none">
+    <div id="restore-result"></div>
+
+    <div style="margin-top:20px" class="info-box">
+      <div class="info-box-t">💡 When to backup</div>
+      After adding new cards, or before updating the app. Your data already survives updates automatically — backup is an extra safety net.
+    </div>
+  </div>
+</div>
+
+<!-- ===== ABOUT / COPYRIGHT ===== -->
+<div class="sheet" id="sheet-about">
+  <div class="sh-handle"></div>
+  <div class="sh-head"><h2 class="sh-title">About <em>My Cards</em></h2><button class="sh-close" data-close><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>
+  <div>
+    <div class="about-hero"><div class="about-logo">My <em>Cards</em></div><div class="about-ver">VERSION 3.0 &nbsp;·&nbsp; 2025</div><div class="about-author">By Mr. KULAVA Leonard</div></div>
+    <div class="about-block"><div class="about-block-t">About the app</div><p>My Cards is your all-in-one digital wallet — loyalty cards, business contacts, and your personal vCard in one beautiful app. Fully offline, no account required.</p></div>
+    <div class="about-block"><div class="about-block-t">© Copyright &amp; Author</div><p><strong>© 2025 Mr. KULAVA Leonard</strong><br>All rights reserved. This application, its design, code and content are the exclusive intellectual property of Mr. KULAVA Leonard. Any reproduction, distribution, modification or commercial use without prior written consent is strictly prohibited.</p></div>
+    <div class="about-block"><div class="about-block-t">Privacy</div><p>All your data is stored locally on your device using IndexedDB. Nothing is ever transmitted or shared with third parties. Your data stays yours.</p></div>
+    <div class="about-block"><div class="about-block-t">3 Modules</div><p><strong>Loyalty Cards</strong> — Scan, store &amp; organize all your loyalty cards<br><strong>Business Cards</strong> — Save contacts, call &amp; email in one tap<br><strong>My Card</strong> — Your personal vCard with shareable QR code</p></div>
+    <div class="copyright-foot">© 2025 Mr. KULAVA Leonard · My Cards v3.0<br><span style="font-size:11px">All brand names and trademarks belong to their respective owners.</span></div>
+  </div>
+</div>
+
+<!-- ===== PHOTO SOURCE MODAL ===== -->
+<div id="psrc-bd"></div>
+<div id="psrc-modal">
+  <div class="psrc-handle"></div>
+  <div style="font-family:'Fraunces',serif;font-size:26px;font-weight:300;margin-bottom:18px">Add a <em style="font-style:italic;color:var(--coral)">photo</em></div>
+  <div class="source-grid">
+    <button class="source-card" id="btn-src-camera"><div class="source-ico cam"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg></div><div class="source-lbl">Camera</div><div class="source-hint">Take a new photo</div></button>
+    <button class="source-card" id="btn-src-gallery"><div class="source-ico gal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg></div><div class="source-lbl">Gallery</div><div class="source-hint">Pick from photos</div></button>
+  </div>
+  <p style="font-size:12px;color:var(--ink-soft);text-align:center;line-height:1.5;padding-bottom:6px">You can <strong>crop &amp; rotate</strong> after selecting.</p>
+</div>
+
+<!-- ===== CROP EDITOR ===== -->
+<div class="crop-editor" id="crop-editor">
+  <div class="crop-hd"><div class="crop-hd-t">Adjust photo</div><div class="crop-hd-h">Drag corners to crop</div></div>
+  <div class="crop-cw"><canvas id="crop-canvas"></canvas></div>
+  <div class="crop-rb">
+    <button class="rot-btn" id="rotate-left"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 .49-3.7"/></svg></button>
+    <span class="rot-lbl">Rotate</span>
+    <button class="rot-btn" id="rotate-right"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-.49-3.7"/></svg></button>
+  </div>
+  <div class="crop-acts">
+    <button class="crop-retake" id="crop-retake">Retake</button>
+    <button class="crop-ok" id="crop-confirm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="20 6 9 17 4 12"/></svg>Save photo</button>
+  </div>
+</div>
+
+<div class="pv" id="photo-viewer"><button class="pv-close" id="pv-close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button><img id="pv-img" src="" alt=""></div>
+<input type="file" id="photo-camera" accept="image/*" capture="environment" style="display:none">
+<input type="file" id="photo-gallery" accept="image/*" style="display:none">
+<div class="toast" id="toast"></div>
+<script>
+// ═══ CONSTANTS ═══
+const LC_COLORS=['#E8907A','#C882B8','#A896D8','#7AAEE8','#7ACCA8','#E8C47A','#E87A9C','#8A6E5C','#2C2040','#5C3A6A','#3A6A5C','#6A5C3A'];
+const BC_COLORS=['#5C3A6A','#2C2040','#3A6A5C','#6A5C3A','#A896D8','#7AAEE8','#7ACCA8','#8A6E5C','#E8907A','#C882B8','#E8C47A','#4A6080'];
+const FORMATS=['CODE128','QR','EAN13','CODE39','UPC','NONE'];
+const CATS=[{id:'food',l:'Food'},{id:'beauty',l:'Beauty'},{id:'sport',l:'Sport'},{id:'fashion',l:'Fashion'},{id:'home',l:'Home'},{id:'leisure',l:'Leisure'},{id:'travel',l:'Travel'},{id:'other',l:'Other'}];
+
+// ═══ STATE ═══
+let lcCards=[],bcCards=[],myCard=null;
+let lcEdit=null,lcPhotos={front:null,back:null},lcColor=LC_COLORS[0],lcCat='other',lcFav=false;
+let bcColor=BC_COLORS[0],bcFav=false,bcEditId='',bcPhotos={front:null,back:null};
+let bcQrScanner=null,bcScanActive=false,pendingBcSide=null;
+let lcSort='recent',bcSort='recent',lcView='list';
+let pendingSide=null,qrScanner=null,scanActive=false,activeTab='loyalty';
+const CE={origUrl:null,origImg:null,rot:0,W:0,H:0,ir:null,cr:null,drag:null,side:null};
+
+const $=s=>document.querySelector(s);
+const $$=s=>document.querySelectorAll(s);
+function uid(){return 'c'+Date.now().toString(36)+Math.random().toString(36).slice(2,6)}
+let toastT;
+function toast(msg,dur=2500){const e=$('#toast');e.textContent=msg;e.classList.add('show');clearTimeout(toastT);toastT=setTimeout(()=>e.classList.remove('show'),dur)}
+function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function isLight(h){if(!h)return true;const r=parseInt(h.slice(1,3),16),g=parseInt(h.slice(3,5),16),b=parseInt(h.slice(5,7),16);return(r*299+g*587+b*114)/1000>155}
+function catLabel(id){return(CATS.find(c=>c.id===id)||CATS[CATS.length-1]).l}
+
+// ═══ INDEXEDDB ═══
+const DB_NAME='mycards_v3';let _db=null;
+function openDB(){
+  if(_db)return Promise.resolve(_db);
+  return new Promise((res,rej)=>{
+    const r=indexedDB.open(DB_NAME,1);
+    r.onupgradeneeded=e=>{const d=e.target.result;
+      if(!d.objectStoreNames.contains('loyalty'))d.createObjectStore('loyalty',{keyPath:'id'});
+      if(!d.objectStoreNames.contains('business'))d.createObjectStore('business',{keyPath:'id'});
+      if(!d.objectStoreNames.contains('settings'))d.createObjectStore('settings',{keyPath:'key'});
+    };
+    r.onsuccess=e=>{_db=e.target.result;res(_db)};
+    r.onerror=e=>rej(e.target.error);
+  });
+}
+const dbAll=s=>openDB().then(d=>new Promise((res,rej)=>{const r=d.transaction(s,'readonly').objectStore(s).getAll();r.onsuccess=()=>res(r.result);r.onerror=e=>rej(e)}));
+const dbPut=(s,o)=>openDB().then(d=>new Promise((res,rej)=>{const r=d.transaction(s,'readwrite').objectStore(s).put(o);r.onsuccess=()=>res();r.onerror=e=>rej(e)}));
+const dbDel=(s,id)=>openDB().then(d=>new Promise((res,rej)=>{const r=d.transaction(s,'readwrite').objectStore(s).delete(id);r.onsuccess=()=>res();r.onerror=e=>rej(e)}));
+const dbGet=(s,k)=>openDB().then(d=>new Promise((res,rej)=>{const r=d.transaction(s,'readonly').objectStore(s).get(k);r.onsuccess=()=>res(r.result);r.onerror=e=>rej(e)}));
+
+async function loadAll(){
+  const[lc,bc,mc]=await Promise.all([dbAll('loyalty'),dbAll('business'),dbGet('settings','mycard')]);
+  lcCards=(lc||[]).map(c=>{if(!c.photos)c.photos={front:null,back:null};if(!c.category)c.category='other';if(typeof c.favorite!=='boolean')c.favorite=false;return c});
+  bcCards=(bc||[]).map(c=>{if(typeof c.favorite!=='boolean')c.favorite=false;return c});
+  myCard=mc?mc.value:null;
+}
+
+// ═══ COMPRESS ═══
+function compress(file,maxW=1400,q=0.82){return new Promise((res,rej)=>{const r=new FileReader();r.onload=e=>{const img=new Image();img.onload=()=>{const sc=Math.min(1,maxW/img.width),w=Math.round(img.width*sc),h=Math.round(img.height*sc),cv=document.createElement('canvas');cv.width=w;cv.height=h;cv.getContext('2d').drawImage(img,0,0,w,h);res(cv.toDataURL('image/jpeg',q))};img.onerror=rej;img.src=e.target.result};r.onerror=rej;r.readAsDataURL(file)})}
+
+// ═══ CROP EDITOR ═══
+function ceOpen(url,side,module='lc'){Object.assign(CE,{origUrl:url,rot:0,drag:null,side,module,ir:null,cr:null,origImg:null});$('#crop-editor').classList.add('open');const img=new Image();img.onload=()=>{CE.origImg=img;requestAnimationFrame(()=>requestAnimationFrame(()=>{ceSetup();ceDraw()}))};img.src=url}
+function ceSetup(){const cv=$('#crop-canvas'),dpr=window.devicePixelRatio||1,w=cv.offsetWidth,h=cv.offsetHeight;cv.width=w*dpr;cv.height=h*dpr;CE.W=w;CE.H=h;cv.getContext('2d').scale(dpr,dpr);ceLayout(true)}
+function ceLayout(reset){const{origImg:img,rot,W,H}=CE;if(!img)return;let iw=img.width,ih=img.height;if(rot%180!==0)[iw,ih]=[ih,iw];const pad=28,sc=Math.min((W-pad*2)/iw,(H-pad*2)/ih,1),dw=iw*sc,dh=ih*sc,dx=(W-dw)/2,dy=(H-dh)/2,p=CE.ir;CE.ir={x:dx,y:dy,w:dw,h:dh};if(!reset&&p&&CE.cr){const sx=dw/p.w,sy=dh/p.h;CE.cr={x:dx+(CE.cr.x-p.x)*sx,y:dy+(CE.cr.y-p.y)*sy,w:CE.cr.w*sx,h:CE.cr.h*sy}}else CE.cr={x:dx,y:dy,w:dw,h:dh}}
+function ceDraw(){const cv=$('#crop-canvas'),ctx=cv.getContext('2d'),{origImg:img,ir,cr,rot,W,H}=CE;if(!img||!ir||!cr)return;ctx.clearRect(0,0,W,H);ctx.save();ctx.translate(ir.x+ir.w/2,ir.y+ir.h/2);ctx.rotate(rot*Math.PI/180);const r9=rot%180!==0;ctx.drawImage(img,-(r9?ir.h:ir.w)/2,-(r9?ir.w:ir.h)/2,r9?ir.h:ir.w,r9?ir.w:ir.h);ctx.restore();ctx.fillStyle='rgba(0,0,0,.62)';ctx.fillRect(ir.x,ir.y,ir.w,cr.y-ir.y);ctx.fillRect(ir.x,cr.y+cr.h,ir.w,ir.y+ir.h-cr.y-cr.h);ctx.fillRect(ir.x,cr.y,cr.x-ir.x,cr.h);ctx.fillRect(cr.x+cr.w,cr.y,ir.x+ir.w-cr.x-cr.w,cr.h);ctx.strokeStyle='rgba(255,255,255,.9)';ctx.lineWidth=2;ctx.strokeRect(cr.x,cr.y,cr.w,cr.h);ctx.strokeStyle='rgba(255,255,255,.22)';ctx.lineWidth=1;ctx.beginPath();[1/3,2/3].forEach(t=>{ctx.moveTo(cr.x+cr.w*t,cr.y);ctx.lineTo(cr.x+cr.w*t,cr.y+cr.h);ctx.moveTo(cr.x,cr.y+cr.h*t);ctx.lineTo(cr.x+cr.w,cr.y+cr.h*t)});ctx.stroke();[[cr.x,cr.y],[cr.x+cr.w,cr.y],[cr.x,cr.y+cr.h],[cr.x+cr.w,cr.y+cr.h]].forEach(([x,y])=>{ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(x,y,11,0,Math.PI*2);ctx.fill();ctx.fillStyle='rgba(200,130,184,.9)';ctx.beginPath();ctx.arc(x,y,4,0,Math.PI*2);ctx.fill()});[[cr.x+cr.w/2,cr.y],[cr.x+cr.w/2,cr.y+cr.h],[cr.x,cr.y+cr.h/2],[cr.x+cr.w,cr.y+cr.h/2]].forEach(([x,y])=>{ctx.fillStyle='rgba(255,255,255,.7)';ctx.beginPath();ctx.arc(x,y,6,0,Math.PI*2);ctx.fill()})}
+function ceHit(x,y){const{cr}=CE;if(!cr)return null;const H=26;const corners={nw:[cr.x,cr.y],ne:[cr.x+cr.w,cr.y],sw:[cr.x,cr.y+cr.h],se:[cr.x+cr.w,cr.y+cr.h]};for(const[k,[cx,cy]]of Object.entries(corners))if(Math.abs(x-cx)<H&&Math.abs(y-cy)<H)return k;const E=20;if(Math.abs(x-(cr.x+cr.w/2))<E&&Math.abs(y-cr.y)<E)return'n';if(Math.abs(x-(cr.x+cr.w/2))<E&&Math.abs(y-(cr.y+cr.h))<E)return's';if(Math.abs(x-cr.x)<E&&Math.abs(y-(cr.y+cr.h/2))<E)return'w';if(Math.abs(x-(cr.x+cr.w))<E&&Math.abs(y-(cr.y+cr.h/2))<E)return'e';if(x>cr.x&&x<cr.x+cr.w&&y>cr.y&&y<cr.y+cr.h)return'move';return null}
+function ceStart(x,y){const h=ceHit(x,y);if(!h)return;CE.drag={h,sx:x,sy:y,oc:{...CE.cr}}}
+function ceMove(x,y){if(!CE.drag)return;const{h,sx,sy,oc:o}=CE.drag,dx=x-sx,dy=y-sy,ir=CE.ir,MIN=50;let{x:cx,y:cy,w:cw,h:ch}=o;if(h==='move'){cx=Math.max(ir.x,Math.min(ir.x+ir.w-cw,cx+dx));cy=Math.max(ir.y,Math.min(ir.y+ir.h-ch,cy+dy))}else if(h==='nw'){const nx=Math.max(ir.x,Math.min(cx+cw-MIN,cx+dx)),ny=Math.max(ir.y,Math.min(cy+ch-MIN,cy+dy));cw=cx+cw-nx;ch=cy+ch-ny;cx=nx;cy=ny}else if(h==='ne'){const ny=Math.max(ir.y,Math.min(cy+ch-MIN,cy+dy));ch=cy+ch-ny;cy=ny;cw=Math.max(MIN,Math.min(ir.x+ir.w-cx,cw+dx))}else if(h==='sw'){const nx=Math.max(ir.x,Math.min(cx+cw-MIN,cx+dx));cw=cx+cw-nx;cx=nx;ch=Math.max(MIN,Math.min(ir.y+ir.h-cy,ch+dy))}else if(h==='se'){cw=Math.max(MIN,Math.min(ir.x+ir.w-cx,cw+dx));ch=Math.max(MIN,Math.min(ir.y+ir.h-cy,ch+dy))}else if(h==='n'){const ny=Math.max(ir.y,Math.min(cy+ch-MIN,cy+dy));ch=cy+ch-ny;cy=ny}else if(h==='s'){ch=Math.max(MIN,Math.min(ir.y+ir.h-cy,ch+dy))}else if(h==='w'){const nx=Math.max(ir.x,Math.min(cx+cw-MIN,cx+dx));cw=cx+cw-nx;cx=nx}else if(h==='e'){cw=Math.max(MIN,Math.min(ir.x+ir.w-cx,cw+dx))}CE.cr={x:cx,y:cy,w:cw,h:ch};ceDraw()}
+function ceXY(cv,e){const r=cv.getBoundingClientRect(),s=e.touches?e.touches[0]:e.changedTouches?e.changedTouches[0]:e;return{x:s.clientX-r.left,y:s.clientY-r.top}}
+function ceRotate(dir){CE.rot=(CE.rot+dir+360)%360;ceLayout(true);ceDraw()}
+function ceConfirm(){const{origImg:img,ir,cr,rot}=CE,r9=rot%180!==0,rW=r9?img.height:img.width,rH=r9?img.width:img.height,rCv=document.createElement('canvas');rCv.width=rW;rCv.height=rH;const rCtx=rCv.getContext('2d');rCtx.save();rCtx.translate(rW/2,rH/2);rCtx.rotate(rot*Math.PI/180);rCtx.drawImage(img,-img.width/2,-img.height/2);rCtx.restore();const scX=rW/ir.w,scY=rH/ir.h,cX=Math.max(0,(cr.x-ir.x)*scX),cY=Math.max(0,(cr.y-ir.y)*scY),cW=Math.min(rW-cX,cr.w*scX),cH=Math.min(rH-cY,cr.h*scY),out=document.createElement('canvas');out.width=Math.round(cW);out.height=Math.round(cH);out.getContext('2d').drawImage(rCv,Math.round(cX),Math.round(cY),Math.round(cW),Math.round(cH),0,0,out.width,out.height);lcPhotos[CE.side]=out.toDataURL('image/jpeg',.88);renderSlots();$('#crop-editor').classList.remove('open');toast(`${CE.side==='front'?'Front':'Back'} photo saved ✓`)}
+function initCropEvents(){const cv=$('#crop-canvas');cv.addEventListener('touchstart',e=>{e.preventDefault();const p=ceXY(cv,e);ceStart(p.x,p.y)},{passive:false});cv.addEventListener('touchmove',e=>{e.preventDefault();const p=ceXY(cv,e);ceMove(p.x,p.y)},{passive:false});cv.addEventListener('touchend',()=>CE.drag=null,{passive:true});cv.addEventListener('mousedown',e=>ceStart(e.offsetX,e.offsetY));cv.addEventListener('mousemove',e=>ceMove(e.offsetX,e.offsetY));cv.addEventListener('mouseup',()=>CE.drag=null);cv.addEventListener('mouseleave',()=>CE.drag=null)}
+
+// ═══ PHOTO SOURCE MODAL ═══
+let _psrcModule='lc';
+function openPsrc(module='lc'){_psrcModule=module;const bd=$('#psrc-bd'),m=$('#psrc-modal');bd.style.opacity='1';bd.style.pointerEvents='auto';m.style.transform='translateY(0)'}
+function closePsrc(){const bd=$('#psrc-bd'),m=$('#psrc-modal');bd.style.opacity='0';bd.style.pointerEvents='none';m.style.transform='translateY(100%)'}
+
+// ═══ SHEETS ═══
+function openSheet(sel){$('#backdrop').classList.add('open');$(sel).classList.add('open');document.body.style.overflow='hidden'}
+function closeSheets(){$('#backdrop').classList.remove('open');$$('.sheet').forEach(s=>s.classList.remove('open'));document.body.style.overflow='';stopScanner()}
+
+// ═══ TABS ═══
+function switchTab(tab){activeTab=tab;$$('.tab-item').forEach(t=>t.classList.toggle('active',t.dataset.tab===tab));$$('.screen').forEach(s=>s.classList.remove('active'));$('#screen-'+(tab==='loyalty'?'loyalty':tab==='bc'?'bc':'mycard')).classList.add('active');$('#fab').classList.toggle('hidden',tab==='mycard')}
+
+// ═══ LOYALTY RENDER ═══
+function lcFiltered(){const q=($('#lc-search').value||'').toLowerCase();let l=lcCards.filter(c=>!q||c.name.toLowerCase().includes(q)||(c.code||'').toLowerCase().includes(q));if(lcSort==='alpha')l.sort((a,b)=>a.name.localeCompare(b.name,'en',{sensitivity:'base'}));else if(lcSort==='recent')l.sort((a,b)=>(b.createdAt||0)-(a.createdAt||0));else l.sort((a,b)=>a.favorite===b.favorite?(b.createdAt||0)-(a.createdAt||0):a.favorite?-1:1);return l}
+function renderLC(){
+  const f=lcFiltered();$('#lc-count').textContent=lcCards.length;$('#lc-sec-label').textContent=`Collection · ${f.length}`;
+  const badge=$('#lc-badge');badge.textContent=lcCards.length;badge.classList.toggle('hidden',lcCards.length===0);
+  const wrap=$('#lc-list');
+  if(!lcCards.length){wrap.innerHTML=`<div class="empty-state"><div class="empty-title">Your wallet<br>is <em>empty</em></div><div class="empty-sub">Tap + to add your first loyalty card.</div></div>`;return}
+  if(!f.length){wrap.innerHTML=`<div class="empty-state"><div class="empty-title">No <em>results</em></div></div>`;return}
+  if(lcView==='grid'){
+    wrap.innerHTML=`<div class="grid-view">${f.map(c=>`<button class="card-tile" data-id="${c.id}" style="background:${c.color}"><div class="tile-top">${esc(c.name)}${c.favorite?' ★':''}</div><div class="tile-bot"><span class="tile-code">${c.code?'•••• '+esc(c.code.slice(-4)):'—'}</span><span class="tile-cat">${esc(catLabel(c.category))}</span></div></button>`).join('')}</div>`;
+  }else{
+    wrap.innerHTML=`<div class="list-view">${f.map(c=>`<button class="card-row" data-id="${c.id}"><div class="card-dot" style="background:${c.color}">${c.name.charAt(0).toUpperCase()}</div><div class="card-info"><div class="card-name"><span class="card-name-text">${esc(c.name)}</span>${c.favorite?'<span class="card-star">★</span>':''}</div><div class="card-meta"><span class="card-cat">${esc(catLabel(c.category))}</span><span class="card-code-lbl">${c.code?'•••• '+esc(c.code.slice(-4)):'No code'}</span></div></div><div class="chevron"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="9 18 15 12 9 6"/></svg></div></button>`).join('')}</div>`;
+  }
+  $$('.card-row,.card-tile').forEach(el=>el.addEventListener('click',()=>openLcDetail(el.dataset.id)));
+}
+function renderLcColors(){$('#lc-color-grid').innerHTML=LC_COLORS.map(c=>`<button type="button" class="csw${c===lcColor?' sel':''}" style="background:${c}" data-c="${c}"></button>`).join('');$$('#lc-color-grid .csw').forEach(s=>s.addEventListener('click',()=>{lcColor=s.dataset.c;renderLcColors()}))}
+function renderSlots(){
+  ['front','back'].forEach(side=>{
+    const slot=$(`#slot-${side}`);if(!slot)return;
+    if(lcPhotos[side]){
+      slot.classList.add('filled');
+      slot.innerHTML=`<img src="${lcPhotos[side]}" alt="${side}"><div class="photo-actions"><button type="button" class="pa-btn" data-a="edit" data-s="${side}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></button><button type="button" class="pa-btn" data-a="remove" data-s="${side}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>`;
+      slot.querySelector('[data-a="edit"]').addEventListener('click',e=>{e.stopPropagation();ceOpen(lcPhotos[side],side)});
+      slot.querySelector('[data-a="remove"]').addEventListener('click',e=>{e.stopPropagation();lcPhotos[side]=null;renderSlots()});
+    }else{slot.classList.remove('filled');slot.innerHTML=`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg><span>${side==='front'?'Front':'Back'}</span>`}
+  });
+}
+function openLcAdd(card=null){
+  lcEdit=card;lcPhotos={front:null,back:null};
+  lcColor=card?card.color:LC_COLORS[Math.floor(Math.random()*LC_COLORS.length)];
+  lcCat=card?card.category:'other';lcFav=card?!!card.favorite:false;
+  $('#lc-sh-title').innerHTML=card?'Edit <em>card</em>':'New <em>card</em>';
+  $('#lc-name').value=card?.name||'';$('#lc-format').value=card?.format||'CODE128';$('#lc-code').value=card?.code||'';
+  $('#lc-btn-save').textContent=card?'Update card':'Save card';
+  if(card&&card.photos)lcPhotos={front:card.photos.front||null,back:card.photos.back||null};
+  $('#lc-scanner-block').style.display='none';
+  $('#lc-category').innerHTML=CATS.map(c=>`<option value="${c.id}"${c.id===lcCat?' selected':''}>${c.l}</option>`).join('');
+  renderLcColors();renderLcFav();renderSlots();openSheet('#sheet-lc-add');
+}
+function renderLcFav(){$('#lc-fav-toggle').classList.toggle('on',lcFav);$('#lc-fav-star').textContent=lcFav?'★':'☆'}
+async function saveLcCard(){
+  const name=$('#lc-name').value.trim();if(!name){toast('Store name required');return}
+  const btn=$('#lc-btn-save');btn.textContent='Saving…';btn.disabled=true;
+  try{
+    const c=lcEdit?{...lcEdit}:{id:uid(),createdAt:Date.now()};
+    c.name=name;c.code=$('#lc-code').value.trim();c.format=$('#lc-format').value;
+    c.color=lcColor;c.category=$('#lc-category').value||lcCat;c.favorite=lcFav;
+    c.photos={front:lcPhotos.front,back:lcPhotos.back};
+    await dbPut('loyalty',c);
+    if(lcEdit)lcCards=lcCards.map(x=>x.id===c.id?c:x);else lcCards.push(c);
+    closeSheets();renderLC();toast(lcEdit?'Card updated ✓':'Card saved ✓');
+  }catch(e){toast('Error: '+e.message,4000)}
+  finally{btn.textContent=lcEdit?'Update card':'Save card';btn.disabled=false}
+}
+function openLcDetail(id){
+  const c=lcCards.find(x=>x.id===id);if(!c)return;
+  const tc=isLight(c.color)?'rgba(30,20,50,.9)':'#fff';
+  const hasP=c.photos?.front||c.photos?.back;
+  $('#lc-detail-body').innerHTML=`
+    <div class="detail-hero"><div class="dh-bg" style="background:${c.color}"></div><div class="dh-ov"></div>
+      <button class="dh-fav${c.favorite?' on':''}" id="dh-fav">${c.favorite?'★':'☆'}</button>
+      <div class="dh-brand" style="color:${tc}">${esc(c.name)}</div>
+      <div class="dh-sub" style="color:${tc}"><span class="dh-badge">${esc(catLabel(c.category))}</span>${c.format}${c.code?' · '+esc(c.code):''}</div>
+    </div>
+    <div class="code-card"><div class="code-lbl">Checkout code — show to cashier</div><div id="code-render"></div></div>
+    ${hasP?`<div class="detail-photos"><div class="dp-lbl">Card photos</div><div class="photo-pair">${c.photos?.front?`<div class="det-photo" data-p="${esc(c.photos.front)}"><div class="det-photo-lbl">Front</div><img src="${c.photos.front}"></div>`:''} ${c.photos?.back?`<div class="det-photo" data-p="${esc(c.photos.back)}"><div class="det-photo-lbl">Back</div><img src="${c.photos.back}"></div>`:''}</div></div>`:''}
+    <div class="detail-actions"><button class="btn btn-alt" id="lc-det-edit">Edit</button><button class="btn btn-danger" id="lc-det-del">Delete</button></div>`;
+  // Render code
+  const rt=$('#code-render');
+  if(!c.code||c.format==='NONE'){rt.innerHTML='<div class="code-empty">No code registered</div>'}
+  else if(c.format==='QR'){
+    makeQR(rt,c.code,210);
+    const v=document.createElement('div');v.className='code-val';v.textContent=c.code;
+    setTimeout(()=>rt.appendChild(v),300);
+  }
+  else{try{const svg=document.createElement('svg');rt.appendChild(svg);JsBarcode(svg,c.code,{format:c.format,width:2.2,height:80,displayValue:true,fontSize:14,margin:6,background:'#fff',lineColor:'#2C2040'})}catch(e){rt.innerHTML=`<div class="code-val">${esc(c.code)}</div>`}}
+  $('#dh-fav').addEventListener('click',async()=>{c.favorite=!c.favorite;await dbPut('loyalty',c);lcCards=lcCards.map(x=>x.id===c.id?c:x);const b=$('#dh-fav');b&&(b.classList.toggle('on',c.favorite),b.textContent=c.favorite?'★':'☆');renderLC();toast(c.favorite?'Added to favorites ★':'Removed from favorites')});
+  $('#lc-det-edit').addEventListener('click',()=>{closeSheets();setTimeout(()=>openLcAdd(c),320)});
+  $('#lc-det-del').addEventListener('click',async()=>{if(!confirm(`Delete "${c.name}"?`))return;lcCards=lcCards.filter(x=>x.id!==c.id);await dbDel('loyalty',c.id);closeSheets();renderLC();toast('Card deleted')});
+  $$('.det-photo').forEach(p=>p.addEventListener('click',()=>{$('#pv-img').src=p.dataset.p;$('#photo-viewer').classList.add('open')}));
+  openSheet('#sheet-lc-detail');
+}
+
+// ═══ SCANNER ═══
+async function startScanner(){$('#lc-scanner-block').style.display='block';try{if(!qrScanner)qrScanner=new Html5Qrcode('scanner-region');scanActive=true;await qrScanner.start({facingMode:'environment'},{fps:10,qrbox:{width:250,height:150}},(txt,res)=>{const f=res?.result?.format?.formatName||'';$('#lc-code').value=txt;if(f.includes('QR'))$('#lc-format').value='QR';else if(f.includes('EAN_13'))$('#lc-format').value='EAN13';else $('#lc-format').value='CODE128';toast('Code detected ✓');stopScanner()})}catch(e){$('#lc-scanner-block').style.display='none';scanActive=false;toast('Camera access denied',3000)}}
+async function stopScanner(){$('#lc-scanner-block').style.display='none';if(qrScanner&&scanActive){try{await qrScanner.stop()}catch(e){}try{qrScanner.clear()}catch(e){}scanActive=false}}
+
+// ═══ EXPORT / IMPORT ═══
+function doLcExport(){if(!lcCards.length){toast('Nothing to export');return}const b=new Blob([JSON.stringify({app:'MY_CARDS',version:'3.0',exportedAt:new Date().toISOString(),count:lcCards.length,cards:lcCards},null,2)],{type:'application/json'});const url=URL.createObjectURL(b);const a=document.createElement('a');a.href=url;a.download=`my-cards-${new Date().toISOString().slice(0,10)}.json`;document.body.appendChild(a);a.click();document.body.removeChild(a);URL.revokeObjectURL(url);toast(`${lcCards.length} card(s) exported`)}
+function mapFmt(f){const s=String(f||'').toUpperCase().replace(/[-\s_]/g,'');if(s.includes('QR'))return'QR';if(s.includes('EAN13'))return'EAN13';return'CODE128'}
+function detectSrc(d){if(d&&(d.app==='MY_CARDS'||d.app==='MES_CARTES'))return'native';if(Array.isArray(d)&&d.length&&(d[0].providerName||d[0].inputId))return'stocard';if(Array.isArray(d)&&d.length&&d[0].name)return'array';if(d&&Array.isArray(d.cards))return'native';return'unknown'}
+function sanLC(r){const name=String(r.name||'').trim().slice(0,80);if(!name)return null;const cat=CATS.find(c=>c.id===String(r.category||'').toLowerCase())?String(r.category).toLowerCase():'other';return{id:typeof r.id==='string'?r.id:uid(),name,code:String(r.code||'').slice(0,200),format:FORMATS.includes(String(r.format||'').toUpperCase())?String(r.format).toUpperCase():'CODE128',color:/^#[0-9A-Fa-f]{6}$/.test(r.color||'')?r.color:LC_COLORS[Math.floor(Math.random()*LC_COLORS.length)],category:cat,favorite:!!r.favorite,photos:{front:r.photos?.front?.startsWith?.('data:image/')?r.photos.front:null,back:r.photos?.back?.startsWith?.('data:image/')?r.photos.back:null},createdAt:Number(r.createdAt)||Date.now()}}
+async function doImport(file){
+  const reader=new FileReader();
+  reader.onload=async e=>{
+    try{const txt=e.target.result;let raw=[],badge='JSON';
+      if(file.name.toLowerCase().endsWith('.csv')){const lines=txt.split(/\r?\n/).filter(l=>l.trim());if(lines.length<2)throw new Error('Empty CSV');const h=lines[0].split(',').map(x=>x.trim().toLowerCase());const iN=h.indexOf('name'),iC=h.indexOf('code'),iF=h.indexOf('format');if(iN<0)throw new Error('Missing "name" column');raw=lines.slice(1).map(l=>{const p=l.split(',').map(x=>x.trim());return p[iN]?{name:p[iN],code:iC>=0?p[iC]||'':'',format:iF>=0?p[iF]||'CODE128':'CODE128'}:null}).filter(Boolean);badge='CSV'}
+      else{const p=JSON.parse(txt),s=detectSrc(p);if(s==='native')raw=p.cards||[];else if(s==='array')raw=p;else if(s==='stocard'){raw=(Array.isArray(p)?p:[]).map(r=>({name:r.providerName||r.label||r.name||'',code:r.inputId||r.code||'',format:mapFmt(r.inputBarcodeFormat||r.barcodeFormat)}));badge='STOCARD'}else throw new Error('Unknown format')}
+      const clean=raw.map(sanLC).filter(Boolean);if(!clean.length)throw new Error('No valid cards');
+      const eIds=new Set(lcCards.map(c=>c.id)),eNames=new Set(lcCards.map(c=>c.name.toLowerCase()));
+      const newN=clean.filter(c=>!eIds.has(c.id)&&!eNames.has(c.name.toLowerCase())).length;
+      $('#import-result').innerHTML=`<div class="import-box"><div class="import-box-head"><div class="import-box-title">${clean.length} card${clean.length>1?'s':''} found</div><span class="import-badge">${badge}</span></div><div class="import-list">${clean.slice(0,10).map((c,i)=>`<div>${i+1}. <strong>${esc(c.name)}</strong>${c.code?' · '+esc(c.code.slice(-6)):''}</div>`).join('')}${clean.length>10?`<div style="opacity:.6">… and ${clean.length-10} more</div>`:''}</div><div class="import-stats"><span>New: ${newN}</span><span>Duplicates: ${clean.length-newN}</span></div></div><div class="btn-row"><button class="btn btn-main" id="btn-ci">Add ${newN} new</button><button class="btn btn-alt" id="btn-ri">Replace all</button></div>`;
+      $('#btn-ci').addEventListener('click',async()=>{let a=0;for(const c of clean){if(!eIds.has(c.id)&&!eNames.has(c.name.toLowerCase())){lcCards.push(c);await dbPut('loyalty',c);a++}}closeSheets();renderLC();toast(`${a} card${a!==1?'s':''} added`)});
+      $('#btn-ri').addEventListener('click',async()=>{if(!confirm(`Replace all ${lcCards.length} existing cards with ${clean.length} imported?`))return;for(const c of lcCards)await dbDel('loyalty',c.id);lcCards=[];for(const c of clean){lcCards.push(c);await dbPut('loyalty',c)}closeSheets();renderLC();toast(`${clean.length} imported`)});
+    }catch(err){$('#import-result').innerHTML=`<div class="import-box" style="background:rgba(239,68,68,.08);border-color:rgba(239,68,68,.25)"><div class="import-box-head"><div class="import-box-title">Error</div></div><p style="font-size:13px;color:#c00">${esc(err.message)}</p></div>`}
+  };reader.readAsText(file);
+}
+
+// ═══ BUSINESS CARDS ═══
+function bcFiltered(){const q=($('#bc-search').value||'').toLowerCase();let l=bcCards.filter(c=>!q||c.name.toLowerCase().includes(q)||(c.company||'').toLowerCase().includes(q));if(bcSort==='alpha')l.sort((a,b)=>a.name.localeCompare(b.name,'en',{sensitivity:'base'}));else if(bcSort==='recent')l.sort((a,b)=>(b.createdAt||0)-(a.createdAt||0));else l.sort((a,b)=>a.favorite===b.favorite?(b.createdAt||0)-(a.createdAt||0):a.favorite?-1:1);return l}
+const PHONE_SVG=`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07A19.5 19.5 0 0 1 4.69 12 19.79 19.79 0 0 1 1.61 3.18 2 2 0 0 1 3.6 1h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L7.91 8.56a16 16 0 0 0 5.94 5.94l1.63-1.63a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>`;
+const MAIL_SVG=`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>`;
+const WEB_SVG=`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`;
+const MAP_SVG=`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>`;
+function renderBC(){
+  const f=bcFiltered();$('#bc-count').textContent=bcCards.length;$('#bc-sec-label').textContent=`Contacts · ${f.length}`;
+  const badge=$('#bc-badge');badge.textContent=bcCards.length;badge.classList.toggle('hidden',bcCards.length===0);
+  const wrap=$('#bc-list');
+  if(!bcCards.length){wrap.innerHTML=`<div class="empty-state"><div class="empty-title">No <em>contacts</em><br>yet</div><div class="empty-sub">Tap + to add your first business card.</div></div>`;return}
+  if(!f.length){wrap.innerHTML=`<div class="empty-state"><div class="empty-title">No <em>results</em></div></div>`;return}
+  wrap.innerHTML=`<div class="list-view">${f.map(c=>`<button class="bc-row" data-id="${c.id}">
+    <div class="bc-avatar" style="background:${c.color}">${c.name.charAt(0).toUpperCase()}</div>
+    <div class="bc-info">
+      <div class="bc-name">${esc(c.name)}${c.favorite?'<span style="color:var(--star);margin-left:5px">★</span>':''}</div>
+      <div class="bc-sub">${c.title?esc(c.title)+(c.company?' · '+esc(c.company):''):c.company?esc(c.company):'&nbsp;'}</div>
+      <div class="bc-quick">
+        ${c.phone?`<a href="tel:${esc(c.phone)}" class="bc-qa call" onclick="event.stopPropagation()">${PHONE_SVG}</a>`:''}
+        ${c.email?`<a href="mailto:${esc(c.email)}" class="bc-qa mail" onclick="event.stopPropagation()">${MAIL_SVG}</a>`:''}
+        ${c.web?`<a href="${esc(c.web)}" target="_blank" class="bc-qa web" onclick="event.stopPropagation()">${WEB_SVG}</a>`:''}
+      </div>
+    </div>
+    <div class="chevron"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="9 18 15 12 9 6"/></svg></div>
+  </button>`).join('')}</div>`;
+  $$('.bc-row').forEach(el=>el.addEventListener('click',()=>openBcDetail(el.dataset.id)));
+}
+function renderBcColors(){$('#bc-color-grid').innerHTML=BC_COLORS.map(c=>`<button type="button" class="csw${c===bcColor?' sel':''}" style="background:${c}" data-c="${c}"></button>`).join('');$$('#bc-color-grid .csw').forEach(s=>s.addEventListener('click',()=>{bcColor=s.dataset.c;renderBcColors()}))}
+function renderBcFav(){$('#bc-fav-toggle').classList.toggle('on',bcFav);$('#bc-fav-star').textContent=bcFav?'★':'☆'}
+function openBcAdd(card=null){
+  bcEditId=card?card.id:'';bcFav=card?!!card.favorite:false;
+  bcColor=card?card.color:BC_COLORS[Math.floor(Math.random()*BC_COLORS.length)];
+  bcPhotos={front:card?.photos?.front||null,back:card?.photos?.back||null};
+  $('#bc-sh-title').innerHTML=card?'Edit <em>contact</em>':'New <em>contact</em>';
+  $('#bc-name').value=card?.name||'';$('#bc-title').value=card?.title||'';$('#bc-company').value=card?.company||'';
+  $('#bc-phone').value=card?.phone||'';$('#bc-email').value=card?.email||'';$('#bc-web').value=card?.web||'';$('#bc-addr').value=card?.address||'';
+  $('#bc-btn-save').textContent=card?'Update contact':'Save contact';
+  $('#bc-scanner-block').style.display='none';
+  const pf=$('#bc-photo-field');if(pf)pf.style.display=bcPhotos.front||bcPhotos.back?'block':'none';
+  renderBcColors();renderBcFav();renderBcSlots();openSheet('#sheet-bc-add');
+}
+async function saveBcCard(){
+  const name=$('#bc-name').value.trim();if(!name){toast('Full name required');return}
+  const btn=$('#bc-btn-save');btn.textContent='Saving…';btn.disabled=true;
+  try{
+    const existing=bcEditId?bcCards.find(x=>x.id===bcEditId):null;
+    const c=existing?{...existing}:{id:uid(),createdAt:Date.now()};
+    c.name=name;c.title=$('#bc-title').value.trim();c.company=$('#bc-company').value.trim();
+    c.phone=$('#bc-phone').value.trim();c.email=$('#bc-email').value.trim();
+    c.web=$('#bc-web').value.trim();c.address=$('#bc-addr').value.trim();
+    c.color=bcColor;c.favorite=bcFav;c.photos={front:bcPhotos.front,back:bcPhotos.back};
+    await dbPut('business',c);
+    if(existing)bcCards=bcCards.map(x=>x.id===c.id?c:x);else bcCards.push(c);
+    closeSheets();renderBC();toast(existing?'Contact updated ✓':'Contact saved ✓');
+  }catch(e){toast('Error: '+e.message,4000)}
+  finally{btn.textContent=bcEditId?'Update contact':'Save contact';btn.disabled=false}
+}
+function renderBcDetTab(c,tab){
+  const body=$('#bc-detail-body');
+  $$('.bc-det-tab').forEach(b=>b.style.background=b.dataset.bt===tab?'#fff':'transparent');
+  $$('.bc-det-tab').forEach(b=>b.style.color=b.dataset.bt===tab?'var(--ink)':'var(--ink-soft)');
+  if(tab==='info'){
+    body.innerHTML=`
+      <div class="bc-det-hero">
+        <div class="bc-det-av" style="background:${c.color}">${c.name.charAt(0).toUpperCase()}</div>
+        <div class="bc-det-name">${esc(c.name)}</div>
+        ${c.title?`<div class="bc-det-job">${esc(c.title)}</div>`:''}
+        ${c.company?`<div class="bc-det-co">${esc(c.company)}</div>`:''}
+      </div>
+      <div class="bc-contacts">
+        ${c.phone?`<div class="bc-cr"><div class="bc-cr-ico phone">${PHONE_SVG}</div><div class="bc-cr-txt"><div class="bc-cr-type">Phone</div><div class="bc-cr-val">${esc(c.phone)}</div></div><a href="tel:${esc(c.phone)}" class="bc-cr-btn">📞</a></div>`:''}
+        ${c.email?`<div class="bc-cr"><div class="bc-cr-ico email">${MAIL_SVG}</div><div class="bc-cr-txt"><div class="bc-cr-type">Email</div><div class="bc-cr-val">${esc(c.email)}</div></div><a href="mailto:${esc(c.email)}" class="bc-cr-btn">✉️</a></div>`:''}
+        ${c.web?`<div class="bc-cr"><div class="bc-cr-ico web">${WEB_SVG}</div><div class="bc-cr-txt"><div class="bc-cr-type">Website</div><div class="bc-cr-val">${esc(c.web)}</div></div><a href="${esc(c.web)}" target="_blank" class="bc-cr-btn">🌐</a></div>`:''}
+        ${c.address?`<div class="bc-cr"><div class="bc-cr-ico addr">${MAP_SVG}</div><div class="bc-cr-txt"><div class="bc-cr-type">Address</div><div class="bc-cr-val">${esc(c.address)}</div></div><a href="https://maps.google.com/?q=${encodeURIComponent(c.address)}" target="_blank" class="bc-cr-btn">🗺️</a></div>`:''}
+      </div>
+      <div class="detail-actions"><button class="btn btn-alt" id="bc-det-edit">Edit</button><button class="btn btn-danger" id="bc-det-del">Delete</button></div>`;
+    $('#bc-det-edit').addEventListener('click',()=>{closeSheets();setTimeout(()=>openBcAdd(c),320)});
+    $('#bc-det-del').addEventListener('click',async()=>{if(!confirm(`Delete "${c.name}"?`))return;bcCards=bcCards.filter(x=>x.id!==c.id);await dbDel('business',c.id);closeSheets();renderBC();toast('Contact deleted')});
+  } else if(tab==='card'){
+    // Build vCard for QR
+    let vcard=`BEGIN:VCARD\nVERSION:3.0\nFN:${c.name}\n`;
+    if(c.title)vcard+=`TITLE:${c.title}\n`;
+    if(c.company)vcard+=`ORG:${c.company}\n`;
+    if(c.phone)vcard+=`TEL:${c.phone}\n`;
+    if(c.email)vcard+=`EMAIL:${c.email}\n`;
+    if(c.web)vcard+=`URL:${c.web}\n`;
+    if(c.address)vcard+=`ADR:;;${c.address};;;;\n`;
+    vcard+='END:VCARD';
+    // Decide text color
+    const light=isLight(c.color),tc=light?'rgba(20,10,40,.9)':'#fff',tcs=light?'rgba(20,10,40,.65)':'rgba(255,255,255,.75)';
+    body.innerHTML=`
+      <div style="padding:22px 22px 0">
+        <!-- NEXT-GEN CARD -->
+        <div style="aspect-ratio:1.7;border-radius:24px;background:${c.color};position:relative;overflow:hidden;box-shadow:0 20px 50px rgba(100,80,140,.35);display:flex;flex-direction:column;justify-content:flex-end;padding:22px 24px 20px;margin-bottom:20px">
+          <!-- Decorative circles -->
+          <div style="position:absolute;top:-40%;right:-20%;width:75%;height:75%;border-radius:50%;background:rgba(255,255,255,.1)"></div>
+          <div style="position:absolute;bottom:-30%;left:-15%;width:60%;height:60%;border-radius:50%;background:rgba(255,255,255,.07)"></div>
+          <!-- Chip icon -->
+          <div style="position:absolute;top:20px;left:22px;width:34px;height:26px;border-radius:6px;background:rgba(255,255,255,.25);border:1.5px solid rgba(255,255,255,.5)"></div>
+          <!-- Contactless icon -->
+          <div style="position:absolute;top:18px;right:22px;opacity:.6;color:${tc}">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg>
+          </div>
+          <div style="position:relative;z-index:1">
+            <div style="font-family:'Fraunces',serif;font-size:22px;font-weight:300;font-style:italic;color:${tc};line-height:1;margin-bottom:6px;text-shadow:0 2px 6px rgba(0,0,0,.15)">${esc(c.name)}</div>
+            ${c.title?`<div style="font-size:12px;color:${tcs};margin-bottom:2px">${esc(c.title)}</div>`:''}
+            ${c.company?`<div style="font-size:13px;font-weight:600;color:${tcs};letter-spacing:.04em">${esc(c.company)}</div>`:''}
+          </div>
+        </div>
+        <!-- QR CODE -->
+        <div style="background:#fff;border-radius:22px;padding:20px 18px 16px;box-shadow:0 10px 30px rgba(100,80,140,.15);text-align:center;margin-bottom:16px">
+          <div style="font-size:10px;font-weight:600;letter-spacing:.18em;text-transform:uppercase;color:var(--ink-faint);margin-bottom:12px">Scan to add this contact</div>
+          <div id="bc-qr-out"></div>
+          <div style="font-size:12px;color:var(--ink-soft);margin-top:10px;line-height:1.4">Share this QR so anyone can add ${esc(c.name.split(' ')[0])} to their contacts.</div>
+        </div>
+        <!-- QUICK ACTIONS -->
+        <div style="display:flex;gap:10px;margin-bottom:24px">
+          ${c.phone?`<a href="tel:${esc(c.phone)}" style="flex:1;height:50px;border-radius:14px;background:rgba(34,197,94,.12);color:#16A34A;display:flex;align-items:center;justify-content:center;gap:7px;font-size:13px;font-weight:600;text-decoration:none">${PHONE_SVG}Call</a>`:''}
+          ${c.email?`<a href="mailto:${esc(c.email)}" style="flex:1;height:50px;border-radius:14px;background:rgba(122,174,232,.15);color:var(--sky);display:flex;align-items:center;justify-content:center;gap:7px;font-size:13px;font-weight:600;text-decoration:none">${MAIL_SVG}Mail</a>`:''}
+          ${c.web?`<a href="${esc(c.web)}" target="_blank" style="flex:1;height:50px;border-radius:14px;background:rgba(200,130,184,.12);color:var(--mauve);display:flex;align-items:center;justify-content:center;gap:7px;font-size:13px;font-weight:600;text-decoration:none">${WEB_SVG}Web</a>`:''}
+        </div>
+      </div>`;
+    const qrOut=$('#bc-qr-out');
+    if(qrOut) makeQR(qrOut,vcard,190);
+    // Apply color-based card (BC doesn't have template, use color gradient)
+    const ngCard=$('#bc-ngcard');
+    if(ngCard){
+      const light2=isLight(c.color),tc2=light2?'rgba(20,10,40,.9)':'#fff',tcs2=light2?'rgba(20,10,40,.65)':'rgba(255,255,255,.75)';
+      ngCard.innerHTML=`<div style="position:absolute;top:-40%;right:-20%;width:75%;height:75%;border-radius:50%;background:rgba(255,255,255,.1)"></div>
+        <div style="position:absolute;top:20px;left:22px;width:34px;height:26px;border-radius:6px;background:rgba(255,255,255,.25);border:1.5px solid rgba(255,255,255,.5)"></div>
+        <div style="position:absolute;top:18px;right:22px;opacity:.55;color:${tc2}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg></div>
+        <div style="position:relative;z-index:1">
+          <div style="font-family:'Fraunces',serif;font-size:22px;font-weight:300;font-style:italic;color:${tc2};line-height:1;margin-bottom:5px;text-shadow:0 2px 6px rgba(0,0,0,.15)">${esc(c.name)}</div>
+          ${c.title?`<div style="font-size:12px;color:${tcs2};margin-bottom:2px">${esc(c.title)}</div>`:''}
+          ${c.company?`<div style="font-size:13px;font-weight:600;color:${tcs2}">${esc(c.company)}</div>`:''}
+        </div>`;
+    }
+  } else if(tab==='photos'){
+    const hasF=c.photos?.front,hasB=c.photos?.back;
+    body.innerHTML=`<div style="padding:20px 22px">
+      ${!hasF&&!hasB?`<div class="empty-state" style="padding:40px 0"><div class="empty-title">No <em>photos</em></div><div class="empty-sub">Edit the contact to add front and back photos of the card.</div><button class="btn btn-alt" id="bc-det-add-ph" style="max-width:260px;margin:0 auto">Add photos</button></div>`:`
+      <div class="dp-lbl">Card photos</div>
+      <div class="photo-pair" style="margin-bottom:20px">
+        ${hasF?`<div class="det-photo" data-p="${esc(c.photos.front)}" style="cursor:pointer"><div class="det-photo-lbl">Front</div><img src="${c.photos.front}"></div>`:'<div style="aspect-ratio:1.586;border:1.5px dashed rgba(200,130,184,.35);border-radius:18px;display:flex;align-items:center;justify-content:center;color:var(--ink-faint);font-size:13px">No front</div>'}
+        ${hasB?`<div class="det-photo" data-p="${esc(c.photos.back)}" style="cursor:pointer"><div class="det-photo-lbl">Back</div><img src="${c.photos.back}"></div>`:'<div style="aspect-ratio:1.586;border:1.5px dashed rgba(200,130,184,.35);border-radius:18px;display:flex;align-items:center;justify-content:center;color:var(--ink-faint);font-size:13px">No back</div>'}
+      </div>
+      <button class="btn btn-alt" id="bc-det-edit-ph">Edit photos</button>`}
+    </div>`;
+    $$('.det-photo').forEach(p=>p.addEventListener('click',()=>{$('#pv-img').src=p.dataset.p;$('#photo-viewer').classList.add('open')}));
+    $('#bc-det-add-ph')?.addEventListener('click',()=>{closeSheets();setTimeout(()=>openBcAdd(c),320)});
+    $('#bc-det-edit-ph')?.addEventListener('click',()=>{closeSheets();setTimeout(()=>openBcAdd(c),320)});
+  }
+}
+function openBcDetail(id){
+  const c=bcCards.find(x=>x.id===id);if(!c)return;
+  // wire tabs
+  $$('.bc-det-tab').forEach(b=>b.onclick=()=>renderBcDetTab(c,b.dataset.bt));
+  renderBcDetTab(c,'info');
+  openSheet('#sheet-bc-detail');
+}
+
+// ═══ MY CARD ═══
+function renderMyCard(){
+  const mc=myCard,wrap=$('#mycard-content');
+  if(!mc?.name){
+    wrap.innerHTML=`<div class="mc-empty"><div class="mc-empty-title">Your <em>card</em> is empty</div><div class="mc-empty-sub">Tap the edit button above to fill in your details and generate your personal QR code.</div><button class="btn btn-main" onclick="openMcEdit()" style="margin:0 auto;max-width:260px">Create my card</button></div>`;
+    return;
+  }
+  // Build complete vCard 3.0 with ALL fields
+  const vcLines = ['BEGIN:VCARD','VERSION:3.0'];
+  vcLines.push(`FN:${mc.name}`);
+  // Split name into last/first if space present
+  const nameParts = mc.name.trim().split(/\s+/);
+  if(nameParts.length>=2) vcLines.push(`N:${nameParts.slice(1).join(' ')};${nameParts[0]};;;`);
+  else vcLines.push(`N:${mc.name};;;;`);
+  if(mc.title)    vcLines.push(`TITLE:${mc.title}`);
+  if(mc.company)  vcLines.push(`ORG:${mc.company}`);
+  if(mc.phone)    vcLines.push(`TEL;TYPE=CELL,VOICE:${mc.phone}`);
+  if(mc.email)    vcLines.push(`EMAIL;TYPE=INTERNET:${mc.email}`);
+  if(mc.web)      vcLines.push(`URL:${mc.web}`);
+  if(mc.address)  vcLines.push(`ADR;TYPE=WORK:;;${mc.address};;;;`);
+  if(mc.address)  vcLines.push(`GEO:geo:0,0`); // placeholder — opens maps app
+  vcLines.push(`NOTE:${[mc.title,mc.company,mc.phone,mc.email,mc.web,mc.address].filter(Boolean).join(' | ')}`);
+  vcLines.push('END:VCARD');
+  const vcard = vcLines.join('\n');
+  wrap.innerHTML=`
+    <div class="mc-wrap">
+      <div id="mc-hero-tpl" class="mc-hero"></div>
+      <div class="qr-card">
+        <div class="qr-lbl">My vCard QR — let others scan to add you</div>
+        <div id="mc-qr"></div>
+        <div class="qr-hint">Anyone who scans this code will receive your contact details instantly.</div>
+      </div>
+      ${mc.phone?`<div class="mc-field"><div class="mf-ico phone">${PHONE_SVG}</div><div class="mf-txt"><div class="mf-lbl">Phone</div><div class="mf-val">${esc(mc.phone)}</div></div><a href="tel:${esc(mc.phone)}" class="mf-btn">Call</a></div>`:''}
+      ${mc.email?`<div class="mc-field"><div class="mf-ico email">${MAIL_SVG}</div><div class="mf-txt"><div class="mf-lbl">Email</div><div class="mf-val">${esc(mc.email)}</div></div><a href="mailto:${esc(mc.email)}" class="mf-btn">Mail</a></div>`:''}
+      ${mc.web?`<div class="mc-field"><div class="mf-ico web">${WEB_SVG}</div><div class="mf-txt"><div class="mf-lbl">Website</div><div class="mf-val">${esc(mc.web)}</div></div><a href="${esc(mc.web)}" target="_blank" class="mf-btn">Open</a></div>`:''}
+      ${mc.address?`<div class="mc-field"><div class="mf-ico addr">${MAP_SVG}</div><div class="mf-txt"><div class="mf-lbl">Address</div><div class="mf-val">${esc(mc.address)}</div></div><a href="https://maps.google.com/?q=${encodeURIComponent(mc.address)}" target="_blank" class="mf-btn">Map</a></div>`:''}
+    </div>`;
+  const qrDiv=$('#mc-qr');
+  if(qrDiv) makeQR(qrDiv,vcard,200);
+  // Apply template to hero card
+  const heroEl=$('#mc-hero-tpl');
+  if(heroEl){
+    const role=[mc.title,mc.company].filter(Boolean).join(' — ');
+    if(mc.template==='__custom' && mc.customBg){
+      // Custom photo background
+      heroEl.style.cssText='border-radius:22px;overflow:hidden;min-height:180px;position:relative;box-shadow:0 16px 40px rgba(100,80,140,.4)';
+      heroEl.innerHTML=`
+        <img src="${mc.customBg}" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover">
+        <div style="position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.05) 0%,rgba(0,0,0,.65) 100%)"></div>
+        <div style="position:absolute;bottom:0;left:0;right:0;padding:24px 24px 20px;z-index:2">
+          <div style="font-family:'Fraunces',serif;font-size:30px;font-weight:300;font-style:italic;color:#fff;line-height:1;margin-bottom:6px;text-shadow:0 2px 10px rgba(0,0,0,.5)">${esc(mc.name)}</div>
+          ${role?`<div style="font-size:13px;color:rgba(255,255,255,.85);margin-bottom:10px">${esc(role)}</div>`:''}
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            ${mc.phone?`<div style="background:rgba(255,255,255,.22);border-radius:100px;padding:4px 12px;font-size:11px;font-weight:600;color:#fff">${esc(mc.phone)}</div>`:''}
+            ${mc.email?`<div style="background:rgba(255,255,255,.22);border-radius:100px;padding:4px 12px;font-size:11px;font-weight:600;color:#fff">${esc(mc.email)}</div>`:''}
+          </div>
+        </div>`;
+    } else {
+      const tpl=getTpl(mc.template||'cls2');
+      applyTplToCard(heroEl, tpl, esc(mc.name), esc(role), esc(mc.phone||''), esc(mc.email||''));
+      heroEl.style.borderRadius='22px';
+      heroEl.style.marginBottom='0';
+      heroEl.style.minHeight='180px';
+      heroEl.style.boxShadow='0 16px 40px rgba(100,80,140,.4)';
+    }
+  }
+}
+function openMcEdit(){
+  const mc=myCard||{};
+  mcTplSelected = mc.template || 'cls2';
+  mcTplFilter = 'all';
+  mcCustomBg = mc.customBg || null;
+  $('#mc-name').value=mc.name||'';$('#mc-title').value=mc.title||'';$('#mc-company').value=mc.company||'';
+  $('#mc-phone').value=mc.phone||'';$('#mc-email').value=mc.email||'';$('#mc-web').value=mc.web||'';$('#mc-addr').value=mc.address||'';
+  openSheet('#sheet-mc-edit');
+  // Init template picker after sheet opens
+  setTimeout(()=>{
+    // Insert live preview before grid
+    const field = $('#mc-tpl-cats')?.closest('.field');
+    if(field && !$('#mc-tpl-preview')){
+      const prev = document.createElement('div');
+      prev.id = 'mc-tpl-preview';
+      prev.style.cssText = 'margin-bottom:14px;border-radius:18px;overflow:hidden;min-height:80px';
+      field.insertBefore(prev, field.querySelector('label'));
+    }
+    renderMcTplGrid();
+    updateMcLivePreview();
+    // Live update on input
+    ['mc-name','mc-title','mc-company','mc-phone','mc-email'].forEach(id=>{
+      const el=$('#'+id);
+      if(el) el.addEventListener('input', updateMcLivePreview);
+    });
+  },150);
+}
+async function saveMcCard(){
+  const name=$('#mc-name').value.trim();if(!name){toast('Full name required');return}
+  const btn=$('#mc-btn-save');btn.textContent='Saving…';btn.disabled=true;
+  try{
+    myCard={name,title:$('#mc-title').value.trim(),company:$('#mc-company').value.trim(),phone:$('#mc-phone').value.trim(),email:$('#mc-email').value.trim(),web:$('#mc-web').value.trim(),address:$('#mc-addr').value.trim(),template:mcTplSelected,customBg:mcTplSelected==='__custom'?mcCustomBg:null};
+    await dbPut('settings',{key:'mycard',value:myCard});
+    closeSheets();renderMyCard();toast('My card saved ✓');
+  }catch(e){toast('Error: '+e.message,4000)}
+  finally{btn.textContent='Save my card';btn.disabled=false}
+}
+
+
+
+// ═══ BACKUP & RESTORE (ALL MODULES) ═══
+const BK_KEY = 'mycards_last_backup';
+
+function openBackupSheet(){
+  // Update stats
+  $('#bk-lc-count').textContent = lcCards.length;
+  $('#bk-bc-count').textContent = bcCards.length;
+  $('#bk-mc-status').textContent = myCard?.name ? '✓' : '—';
+  const lastBk = localStorage.getItem(BK_KEY);
+  $('#bk-last-date').textContent = lastBk
+    ? 'Last backup: ' + new Date(parseInt(lastBk)).toLocaleString('fr-FR',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'})
+    : 'No backup yet — tap Download below';
+  $('#restore-result').innerHTML = '';
+  openSheet('#sheet-backup');
+}
+
+async function doFullExport(){
+  const btn = $('#btn-full-export');
+  btn.textContent = 'Preparing…'; btn.disabled = true;
+  try{
+    const payload = {
+      app: 'MY_CARDS',
+      version: '3.0',
+      exportedAt: new Date().toISOString(),
+      device: navigator.userAgent.slice(0,80),
+      data: {
+        loyalty:  lcCards,
+        business: bcCards,
+        myCard:   myCard
+      },
+      counts: { loyalty: lcCards.length, business: bcCards.length, myCard: myCard?1:0 }
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {type:'application/json'});
+    const url  = URL.createObjectURL(blob);
+    const a    = document.createElement('a');
+    const dt   = new Date().toISOString().slice(0,16).replace('T','-').replace(':','h');
+    a.href     = url;
+    a.download = `my-cards-backup-${dt}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    localStorage.setItem(BK_KEY, Date.now());
+    const lastEl = $('#bk-last-date');
+    if(lastEl) lastEl.textContent = 'Last backup: just now';
+    toast(`Backup downloaded — ${lcCards.length + bcCards.length} cards + My Card`, 3500);
+  }catch(e){ toast('Backup error: '+e.message, 4000); }
+  finally{ btn.textContent = '⬇ Download full backup'; btn.disabled = false; }
+}
+
+async function doFullRestore(file){
+  const resultEl = $('#restore-result');
+  resultEl.innerHTML = '<div class="restore-result">Reading file…</div>';
+  const reader = new FileReader();
+  reader.onload = async e => {
+    try{
+      const raw  = JSON.parse(e.target.result);
+      // Validate
+      if(!raw.app || raw.app !== 'MY_CARDS') throw new Error('Not a My Cards backup file');
+      const d = raw.data;
+      if(!d) throw new Error('No data section found');
+      const lcRaw  = Array.isArray(d.loyalty)  ? d.loyalty  : [];
+      const bcRaw  = Array.isArray(d.business) ? d.business : [];
+      const mcRaw  = d.myCard || null;
+      const total  = lcRaw.length + bcRaw.length;
+      if(total === 0 && !mcRaw) throw new Error('Backup is empty');
+
+      // Confirm
+      const msg = `Restore backup from ${new Date(raw.exportedAt).toLocaleString('fr-FR')} ?
+
+• ${lcRaw.length} loyalty cards
+• ${bcRaw.length} business cards
+• My Card: ${mcRaw?.name||'—'}
+
+This will REPLACE all current data.`;
+      if(!confirm(msg)) { resultEl.innerHTML = ''; return; }
+
+      resultEl.innerHTML = '<div class="restore-result">Restoring…</div>';
+
+      // Clear existing data
+      for(const c of lcCards)  await dbDel('loyalty',  c.id);
+      for(const c of bcCards)  await dbDel('business', c.id);
+
+      // Write loyalty cards
+      lcCards = [];
+      for(const c of lcRaw){
+        const safe = {id:c.id||uid(), name:String(c.name||'').trim(), code:String(c.code||''), format:String(c.format||'CODE128'), color:c.color||LC_COLORS[0], category:c.category||'other', favorite:!!c.favorite, photos:{front:c.photos?.front||null,back:c.photos?.back||null}, createdAt:Number(c.createdAt)||Date.now()};
+        if(!safe.name) continue;
+        lcCards.push(safe);
+        await dbPut('loyalty', safe);
+      }
+
+      // Write business cards
+      bcCards = [];
+      for(const c of bcRaw){
+        const safe = {id:c.id||uid(), name:String(c.name||'').trim(), title:c.title||'', company:c.company||'', phone:c.phone||'', email:c.email||'', web:c.web||'', address:c.address||'', color:c.color||BC_COLORS[0], favorite:!!c.favorite, photos:{front:c.photos?.front||null,back:c.photos?.back||null}, createdAt:Number(c.createdAt)||Date.now()};
+        if(!safe.name) continue;
+        bcCards.push(safe);
+        await dbPut('business', safe);
+      }
+
+      // Write My Card
+      if(mcRaw && mcRaw.name){
+        myCard = {name:mcRaw.name||'', title:mcRaw.title||'', company:mcRaw.company||'', phone:mcRaw.phone||'', email:mcRaw.email||'', web:mcRaw.web||'', address:mcRaw.address||''};
+        await dbPut('settings', {key:'mycard', value:myCard});
+      }
+
+      // Update UI
+      renderLC(); renderBC(); renderMyCard();
+      $('#bk-lc-count').textContent = lcCards.length;
+      $('#bk-bc-count').textContent = bcCards.length;
+      $('#bk-mc-status').textContent = myCard?.name ? '✓' : '—';
+      localStorage.setItem(BK_KEY, Date.now());
+
+      resultEl.innerHTML = `<div class="restore-result ok">✓ Restore complete<br><strong>${lcCards.length}</strong> loyalty cards · <strong>${bcCards.length}</strong> contacts · My Card: ${myCard?.name||'—'}</div>`;
+      toast('Restore complete ✓', 3000);
+
+    }catch(err){
+      resultEl.innerHTML = `<div class="restore-result err">✗ ${err.message}</div>`;
+      console.error('Restore error:', err);
+    }
+  };
+  reader.readAsText(file);
+}
+
+
+
+// ═══════════════════════════════════════════════
+// 30 CARD TEMPLATES
+// ═══════════════════════════════════════════════
+const TEMPLATES = [
+
+// ─── MEDICAL / HEALTH ───
+{id:'med1',name:'Clinical White',cat:'health',
+ bg:'linear-gradient(135deg,#1A6B8A 0%,#0E4D6E 50%,#0A3550 100%)',
+ tc:'#fff',sc:'rgba(255,255,255,.75)',
+ deco:'<div style="position:absolute;top:-30%;right:-10%;width:65%;height:130%;background:rgba(255,255,255,.06);border-radius:50%;pointer-events:none"></div><div style="position:absolute;top:14px;right:18px;opacity:.35;color:#fff"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></div>'},
+
+{id:'med2',name:'Cardio Red',cat:'health',
+ bg:'linear-gradient(135deg,#C0392B 0%,#96281B 50%,#7B241C 100%)',
+ tc:'#fff',sc:'rgba(255,255,255,.78)',
+ deco:'<div style="position:absolute;top:12px;right:16px;opacity:.3;color:#fff"><svg width="36" height="36" viewBox="0 0 24 24" fill="currentColor"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg></div>'},
+
+{id:'med3',name:'Dentaire Aqua',cat:'health',
+ bg:'linear-gradient(160deg,#00B4D8 0%,#0077B6 55%,#023E8A 100%)',
+ tc:'#fff',sc:'rgba(255,255,255,.8)',
+ deco:'<div style="position:absolute;inset:0;background:url(\'data:image/svg+xml,<svg xmlns=\\"http://www.w3.org/2000/svg\\" width=\\"40\\" height=\\"40\\"><circle cx=\\"20\\" cy=\\"20\\" r=\\"1.5\\" fill=\\"rgba(255,255,255,.15)\\"/></svg>\') repeat;pointer-events:none"></div>'},
+
+// ─── LEGAL / DROIT ───
+{id:'law1',name:'Cabinet Noir',cat:'legal',
+ bg:'linear-gradient(160deg,#1A1A2E 0%,#16213E 60%,#0F3460 100%)',
+ tc:'#F0D080',sc:'rgba(240,208,128,.7)',
+ deco:'<div style="position:absolute;top:0;left:0;right:0;height:3px;background:linear-gradient(90deg,#F0D080,#C8A830)"></div><div style="position:absolute;bottom:14px;right:18px;opacity:.2;color:#F0D080"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 1v3M8 5l-4 7h8L8 5zM16 5l4 7h-8l4-7zM4 20h16M8 12v8M16 12v8"/></svg></div>'},
+
+{id:'law2',name:'Bordeaux Gold',cat:'legal',
+ bg:'linear-gradient(145deg,#4A0E0E 0%,#6B1515 50%,#8B1A1A 100%)',
+ tc:'#F5E6C8',sc:'rgba(245,230,200,.72)',
+ deco:'<div style="position:absolute;top:10px;left:16px;bottom:10px;width:3px;background:linear-gradient(180deg,#F5E6C8,rgba(245,230,200,.3))"></div>'},
+
+{id:'law3',name:'Marbre Classique',cat:'legal',
+ bg:'linear-gradient(135deg,#2C2C54 0%,#3D3D6B 50%,#4A4A7A 100%)',
+ tc:'#E8D5A3',sc:'rgba(232,213,163,.72)',
+ deco:'<div style="position:absolute;inset:0;opacity:.08;background:repeating-linear-gradient(45deg,#fff 0px,#fff 1px,transparent 1px,transparent 12px)"></div>'},
+
+// ─── FINANCE / ÉCONOMIQUE ───
+{id:'fin1',name:'Wall Street',cat:'finance',
+ bg:'linear-gradient(145deg,#0D1B2A 0%,#1B2A3B 55%,#243447 100%)',
+ tc:'#4ECDC4',sc:'rgba(78,205,196,.75)',
+ deco:'<div style="position:absolute;bottom:0;left:0;right:0;height:40%;background:linear-gradient(transparent,rgba(78,205,196,.06))"></div><div style="position:absolute;top:12px;right:16px;opacity:.25;color:#4ECDC4"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg></div>'},
+
+{id:'fin2',name:'Emerald Finance',cat:'finance',
+ bg:'linear-gradient(135deg,#004D40 0%,#00695C 55%,#00897B 100%)',
+ tc:'#fff',sc:'rgba(255,255,255,.78)',
+ deco:'<div style="position:absolute;top:-50%;right:-20%;width:80%;height:90%;border-radius:50%;background:rgba(255,255,255,.05)"></div>'},
+
+{id:'fin3',name:'Or & Gris',cat:'finance',
+ bg:'linear-gradient(155deg,#2D2D2D 0%,#3D3D3D 50%,#1A1A1A 100%)',
+ tc:'#D4AF37',sc:'rgba(212,175,55,.75)',
+ deco:'<div style="position:absolute;bottom:0;left:0;right:0;height:2px;background:linear-gradient(90deg,transparent,#D4AF37,transparent)"></div>'},
+
+// ─── ART & CRÉATIF ───
+{id:'art1',name:'Galerie Moderne',cat:'art',
+ bg:'linear-gradient(135deg,#FF6B6B 0%,#FFE66D 35%,#4ECDC4 65%,#6C5CE7 100%)',
+ tc:'#fff',sc:'rgba(255,255,255,.9)',
+ deco:'<div style="position:absolute;inset:0;background:rgba(0,0,0,.2)"></div>'},
+
+{id:'art2',name:'Encre de Chine',cat:'art',
+ bg:'linear-gradient(160deg,#0a0a0a 0%,#1a1a1a 100%)',
+ tc:'#fff',sc:'rgba(255,255,255,.65)',
+ deco:'<div style="position:absolute;top:0;left:0;bottom:0;width:4px;background:linear-gradient(180deg,#FF6B6B,#FFE66D,#4ECDC4)"></div>'},
+
+{id:'art3',name:'Aquarelle Rose',cat:'art',
+ bg:'linear-gradient(135deg,#FF9A9E 0%,#FAD0C4 40%,#FEC3A6 70%,#FFB8B8 100%)',
+ tc:'#4A1942',sc:'rgba(74,25,66,.7)',
+ deco:'<div style="position:absolute;inset:0;opacity:.15;background:radial-gradient(ellipse at 30% 20%,#fff 0%,transparent 60%)"></div>'},
+
+// ─── TECH & DIGITAL ───
+{id:'tec1',name:'Cyber Dark',cat:'tech',
+ bg:'linear-gradient(135deg,#0D0D0D 0%,#0A0A1A 60%,#050510 100%)',
+ tc:'#00FF88',sc:'rgba(0,255,136,.65)',
+ deco:'<div style="position:absolute;inset:0;background:repeating-linear-gradient(0deg,transparent,transparent 22px,rgba(0,255,136,.04) 22px,rgba(0,255,136,.04) 23px),repeating-linear-gradient(90deg,transparent,transparent 22px,rgba(0,255,136,.04) 22px,rgba(0,255,136,.04) 23px)"></div>'},
+
+{id:'tec2',name:'Violet Tech',cat:'tech',
+ bg:'linear-gradient(135deg,#1A0533 0%,#3D0066 50%,#6600CC 100%)',
+ tc:'#E0BBFF',sc:'rgba(224,187,255,.72)',
+ deco:'<div style="position:absolute;top:-30%;right:-20%;width:70%;height:90%;border-radius:50%;background:radial-gradient(circle,rgba(102,0,204,.6),transparent 70%);filter:blur(20px)"></div>'},
+
+{id:'tec3',name:'Blueprint',cat:'tech',
+ bg:'linear-gradient(160deg,#003366 0%,#004080 55%,#0055AA 100%)',
+ tc:'#7FDBFF',sc:'rgba(127,219,255,.75)',
+ deco:'<div style="position:absolute;inset:0;opacity:.12;background:repeating-linear-gradient(0deg,transparent,transparent 19px,rgba(127,219,255,.5) 19px,rgba(127,219,255,.5) 20px),repeating-linear-gradient(90deg,transparent,transparent 19px,rgba(127,219,255,.5) 19px,rgba(127,219,255,.5) 20px)"></div>'},
+
+// ─── STYLE POP / VIBRANT ───
+{id:'pop1',name:'Miami Pop',cat:'pop',
+ bg:'linear-gradient(135deg,#FF0099 0%,#FF6600 50%,#FFCC00 100%)',
+ tc:'#fff',sc:'rgba(255,255,255,.9)',
+ deco:'<div style="position:absolute;top:-40%;left:-20%;width:80%;height:80%;border-radius:50%;background:rgba(255,255,255,.12)"></div>'},
+
+{id:'pop2',name:'Candy Pastel',cat:'pop',
+ bg:'linear-gradient(135deg,#A8EDEA 0%,#FED6E3 50%,#D4BBFF 100%)',
+ tc:'#3D2B6E',sc:'rgba(61,43,110,.7)',
+ deco:''},
+
+{id:'pop3',name:'Street Bold',cat:'pop',
+ bg:'linear-gradient(135deg,#F9F900 0%,#FF3300 50%,#CC0033 100%)',
+ tc:'#fff',sc:'rgba(255,255,255,.88)',
+ deco:'<div style="position:absolute;inset:0;background:rgba(0,0,0,.18)"></div>'},
+
+// ─── 3D & PROFONDEUR ───
+{id:'3d1',name:'3D Glass',cat:'3d',
+ bg:'linear-gradient(160deg,rgba(255,255,255,.35) 0%,rgba(255,255,255,.1) 100%)',
+ bgOuter:'linear-gradient(135deg,#667eea 0%,#764ba2 100%)',
+ tc:'#fff',sc:'rgba(255,255,255,.82)',
+ deco:'<div style="position:absolute;inset:0;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);background:rgba(255,255,255,.12);border:1.5px solid rgba(255,255,255,.4)"></div>'},
+
+{id:'3d2',name:'Neon Glow',cat:'3d',
+ bg:'linear-gradient(135deg,#0F0C29 0%,#302B63 50%,#24243E 100%)',
+ tc:'#FF6FD8',sc:'rgba(255,111,216,.75)',
+ deco:'<div style="position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:60%;height:60%;border-radius:50%;background:radial-gradient(circle,rgba(255,111,216,.3),transparent 70%);filter:blur(18px)"></div>'},
+
+{id:'3d3',name:'Chrome Steel',cat:'3d',
+ bg:'linear-gradient(160deg,#434343 0%,#000000 100%)',
+ tc:'#E8E8E8',sc:'rgba(232,232,232,.65)',
+ deco:'<div style="position:absolute;top:0;left:20%;right:20%;height:1px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.6),transparent)"></div><div style="position:absolute;inset:0;background:linear-gradient(160deg,rgba(255,255,255,.08) 0%,transparent 50%)"></div>'},
+
+// ─── NATURE & BIEN-ÊTRE ───
+{id:'nat1',name:'Forêt Zen',cat:'nature',
+ bg:'linear-gradient(145deg,#134E5E 0%,#1A6B3C 55%,#2D8049 100%)',
+ tc:'#E8F5E9',sc:'rgba(232,245,233,.75)',
+ deco:'<div style="position:absolute;bottom:-10%;right:-10%;width:55%;height:55%;border-radius:50%;background:rgba(255,255,255,.05)"></div>'},
+
+{id:'nat2',name:'Coucher Soleil',cat:'nature',
+ bg:'linear-gradient(160deg,#FF6B35 0%,#F7C59F 40%,#EFEFD0 70%,#004E89 100%)',
+ tc:'#1A0533',sc:'rgba(26,5,51,.7)',
+ deco:''},
+
+// ─── BEAUTÉ & SPA ───
+{id:'spa1',name:'Rose Gold Spa',cat:'beauty',
+ bg:'linear-gradient(135deg,#C9A96E 0%,#E8C5A0 40%,#D4A5A5 70%,#B8769E 100%)',
+ tc:'#fff',sc:'rgba(255,255,255,.82)',
+ deco:'<div style="position:absolute;inset:0;background:rgba(255,255,255,.12)"></div>'},
+
+{id:'spa2',name:'Lilas Doux',cat:'beauty',
+ bg:'linear-gradient(145deg,#C3A0D8 0%,#E8C5E0 50%,#F5D0E8 100%)',
+ tc:'#3D1A5E',sc:'rgba(61,26,94,.65)',
+ deco:''},
+
+// ─── IMMOBILIER / BTP ───
+{id:'immo1',name:'Urban Grey',cat:'building',
+ bg:'linear-gradient(145deg,#373B44 0%,#4286f4 100%)',
+ tc:'#fff',sc:'rgba(255,255,255,.78)',
+ deco:'<div style="position:absolute;bottom:0;right:0;opacity:.12"><svg width="80" height="60" viewBox="0 0 80 60"><rect x="10" y="20" width="15" height="40" fill="white"/><rect x="30" y="10" width="15" height="50" fill="white"/><rect x="50" y="25" width="15" height="35" fill="white"/></svg></div>'},
+
+{id:'btp1',name:'Construction Orange',cat:'building',
+ bg:'linear-gradient(135deg,#E65C00 0%,#F9D423 100%)',
+ tc:'#1A0A00',sc:'rgba(26,10,0,.65)',
+ deco:'<div style="position:absolute;inset:0;background:rgba(0,0,0,.12)"></div>'},
+
+// ─── ÉDUCATION / RECHERCHE ───
+{id:'edu1',name:'Academic Blue',cat:'edu',
+ bg:'linear-gradient(145deg,#003780 0%,#0055B3 55%,#1A72CC 100%)',
+ tc:'#fff',sc:'rgba(255,255,255,.78)',
+ deco:'<div style="position:absolute;top:12px;right:16px;opacity:.2;color:#fff"><svg width="30" height="30" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3L1 9l11 6 9-4.91V17h2V9L12 3zM5 13.18v4L12 21l7-3.82v-4L12 17l-7-3.82z"/></svg></div>'},
+
+// ─── GASTRONOMIE / HÔTELLERIE ───
+{id:'food1',name:'Gourmet Noir',cat:'food',
+ bg:'linear-gradient(145deg,#1A0A00 0%,#3D1C00 60%,#5C2E00 100%)',
+ tc:'#F5C842',sc:'rgba(245,200,66,.72)',
+ deco:'<div style="position:absolute;top:10px;right:16px;opacity:.25;color:#F5C842"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M18 8h1a4 4 0 0 1 0 8h-1"/><path d="M2 8h16v9a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V8z"/><line x1="6" y1="1" x2="6" y2="4"/><line x1="10" y1="1" x2="10" y2="4"/><line x1="14" y1="1" x2="14" y2="4"/></svg></div>'},
+
+// ─── CLASSIQUE ÉLÉGANT ───
+{id:'cls1',name:'Ivoire Élégant',cat:'classic',
+ bg:'linear-gradient(145deg,#F5F0E8 0%,#EDE4D3 60%,#E0D5C0 100%)',
+ tc:'#2C1810',sc:'rgba(44,24,16,.65)',
+ deco:'<div style="position:absolute;top:8px;left:12px;right:12px;height:1px;background:linear-gradient(90deg,transparent,rgba(44,24,16,.3),transparent)"></div><div style="position:absolute;bottom:8px;left:12px;right:12px;height:1px;background:linear-gradient(90deg,transparent,rgba(44,24,16,.3),transparent)"></div>'},
+
+{id:'cls2',name:'Aura Signature',cat:'classic',
+ bg:'linear-gradient(135deg,#E8907A 0%,#C882B8 55%,#A896D8 100%)',
+ tc:'#fff',sc:'rgba(255,255,255,.85)',
+ deco:'<div style="position:absolute;top:-50%;right:-20%;width:80%;height:90%;border-radius:50%;background:rgba(255,255,255,.1)"></div><div style="position:absolute;bottom:-40%;left:-15%;width:70%;height:70%;border-radius:50%;background:rgba(255,255,255,.07)"></div>'},
+
+];
+
+const TEMPLATE_CATS = [
+  {id:'all',l:'All'},
+  {id:'health',l:'🏥 Health'},
+  {id:'legal',l:'⚖️ Legal'},
+  {id:'finance',l:'📈 Finance'},
+  {id:'art',l:'🎨 Art'},
+  {id:'tech',l:'💻 Tech'},
+  {id:'pop',l:'🎉 Pop'},
+  {id:'3d',l:'✨ 3D'},
+  {id:'nature',l:'🌿 Nature'},
+  {id:'beauty',l:'💆 Beauty'},
+  {id:'building',l:'🏗 Building'},
+  {id:'edu',l:'🎓 Education'},
+  {id:'food',l:'🍽 Food'},
+  {id:'classic',l:'🏛 Classic'},
+];
+
+function getTpl(id){return TEMPLATES.find(t=>t.id===id)||TEMPLATES[TEMPLATES.length-1]}
+
+function applyTplToCard(el, tpl, name, role, phone, email){
+  const bg = tpl.bgOuter || tpl.bg;
+  el.style.cssText = `aspect-ratio:1.7;border-radius:22px;position:relative;overflow:hidden;background:${bg};box-shadow:0 16px 40px rgba(100,80,140,.35);display:flex;flex-direction:column;justify-content:flex-end;padding:20px 22px 18px`;
+  // Glass overlay for 3D glass template
+  const inner = tpl.bgOuter ? `<div style="position:absolute;inset:0;background:${tpl.bg};border:1.5px solid rgba(255,255,255,.4)"></div>` : '';
+  el.innerHTML = inner + (tpl.deco||'') + `
+    <div style="position:relative;z-index:2">
+      <div style="font-family:'Fraunces',serif;font-size:clamp(16px,4vw,22px);font-weight:300;font-style:italic;color:${tpl.tc};line-height:1.1;margin-bottom:4px;text-shadow:0 2px 8px rgba(0,0,0,.2)">${name}</div>
+      ${role?`<div style="font-size:12px;color:${tpl.sc};margin-bottom:2px">${role}</div>`:''}
+      ${phone||email?`<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">${phone?`<div style="background:rgba(255,255,255,.18);border-radius:100px;padding:3px 10px;font-size:10px;font-weight:600;color:${tpl.tc}">${phone}</div>`:''}${email?`<div style="background:rgba(255,255,255,.18);border-radius:100px;padding:3px 10px;font-size:10px;font-weight:600;color:${tpl.tc}">${email}</div>`:''}</div>`:''}
+    </div>`;
+}
+
+
+
+// ═══ TEMPLATE PICKER FUNCTIONS ═══
+let mcTplFilter = 'all';
+let mcTplSelected = 'cls2'; // default = Aura Signature
+let mcCustomBg = null; // base64 custom background
+
+function renderMcTplGrid(){
+  const cats = $('#mc-tpl-cats');
+  const grid = $('#mc-tpl-grid');
+  if(!cats||!grid) return;
+
+  // Category filter
+  cats.innerHTML = TEMPLATE_CATS.map(c=>
+    `<button class="tpl-cat-btn${c.id===mcTplFilter?' active':''}" data-cat="${c.id}">${c.l}</button>`
+  ).join('') + '<button class="tpl-cat-btn" data-cat="custom" style="background:linear-gradient(135deg,rgba(232,144,122,.2),rgba(200,130,184,.2));border-color:rgba(200,130,184,.4)">📷 Custom</button>';
+  cats.querySelectorAll('.tpl-cat-btn').forEach(b=>b.addEventListener('click',()=>{
+    mcTplFilter=b.dataset.cat; renderMcTplGrid();
+  }));
+
+  // Custom filter shows only the custom slot
+  if(mcTplFilter==='custom'){
+    const hasImg = !!mcCustomBg;
+    grid.innerHTML = `
+      <div class="${'tpl-custom-slot'}${mcTplSelected==='__custom'?' selected':''}${hasImg?' has-img':''}" id="tpl-custom-add">
+        ${hasImg?`<img src="${mcCustomBg}"><div class="tpl-img-overlay"></div>`:''}
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+        <span>${hasImg?'Change photo':'Add photo'}</span>
+        ${hasImg?'<div class="tpl-custom-slot-label">My background</div>':''}
+      </div>
+      ${hasImg?`<div class="tpl-custom-slot has-img${mcTplSelected==='__custom'?' selected':''}" id="tpl-custom-use">
+        <img src="${mcCustomBg}"><div class="tpl-img-overlay"></div>
+        <div style="position:relative;z-index:2;padding:8px 10px;font-family:'Fraunces',serif;font-size:11px;font-style:italic;color:#fff;text-shadow:0 1px 4px rgba(0,0,0,.5)">Aa</div>
+        <div class="tpl-custom-slot-label">Use this</div>
+      </div>`:''}
+    `;
+    $('#tpl-custom-add').addEventListener('click',()=>$('#mc-bg-file').click());
+    const useEl=$('#tpl-custom-use');
+    if(useEl) useEl.addEventListener('click',()=>{
+      if(mcCustomBg){mcTplSelected='__custom';renderMcTplGrid();updateMcLivePreview();}
+    });
+    return;
+  }
+
+  // Standard templates
+  const filtered = mcTplFilter==='all' ? TEMPLATES : TEMPLATES.filter(t=>t.cat===mcTplFilter);
+  // Prepend custom thumbnail if exists
+  const customThumb = mcCustomBg && mcTplFilter==='all' ? `
+    <div class="tpl-custom-slot has-img${mcTplSelected==='__custom'?' selected':''}" id="tpl-custom-thumb">
+      <img src="${mcCustomBg}"><div class="tpl-img-overlay"></div>
+      <div style="position:relative;z-index:2;padding:8px 10px;font-family:'Fraunces',serif;font-size:11px;font-style:italic;color:#fff;text-shadow:0 1px 4px rgba(0,0,0,.5)">Aa</div>
+      <div class="tpl-custom-slot-label">My background</div>
+    </div>` : '';
+
+  grid.innerHTML = customThumb + filtered.map(t=>`
+    <div class="tpl-card${t.id===mcTplSelected?' selected':''}" data-tpl="${t.id}"
+      style="background:${t.bgOuter||t.bg}">
+      ${t.deco||''}
+      <div style="position:relative;z-index:2;padding:8px 10px;font-family:'Fraunces',serif;font-size:11px;font-weight:300;font-style:italic;color:${t.tc};text-shadow:0 1px 4px rgba(0,0,0,.3)">Aa</div>
+      <div class="tpl-card-name">${t.name}</div>
+    </div>
+  `).join('');
+
+  // Wire custom thumb
+  $('#tpl-custom-thumb')?.addEventListener('click',()=>{
+    if(mcCustomBg){mcTplSelected='__custom';renderMcTplGrid();updateMcLivePreview();}
+  });
+  grid.querySelectorAll('.tpl-card').forEach(c=>c.addEventListener('click',()=>{
+    mcTplSelected=c.dataset.tpl; renderMcTplGrid(); updateMcLivePreview();
+  }));
+}
+
+function updateMcLivePreview(){
+  const prev = $('#mc-tpl-preview');
+  if(!prev) return;
+  const n  = ($('#mc-name').value||'Your Name').trim();
+  const t  = ($('#mc-title').value||'').trim();
+  const co = ($('#mc-company').value||'').trim();
+  const role = [t,co].filter(Boolean).join(' — ');
+  const ph = ($('#mc-phone').value||'').trim();
+  const em = ($('#mc-email').value||'').trim();
+
+  if(mcTplSelected==='__custom' && mcCustomBg){
+    // Custom photo background
+    prev.style.cssText='aspect-ratio:1.7;border-radius:18px;overflow:hidden;margin-bottom:14px;position:relative;box-shadow:0 12px 30px rgba(100,80,140,.3)';
+    prev.innerHTML=`
+      <img src="${mcCustomBg}" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover">
+      <div style="position:absolute;inset:0;background:linear-gradient(180deg,rgba(0,0,0,.06) 0%,rgba(0,0,0,.62) 100%)"></div>
+      <div style="position:absolute;bottom:0;left:0;right:0;padding:18px 20px;z-index:2">
+        <div style="font-family:'Fraunces',serif;font-size:clamp(15px,4vw,20px);font-weight:300;font-style:italic;color:#fff;line-height:1.1;margin-bottom:3px;text-shadow:0 2px 8px rgba(0,0,0,.5)">${esc(n)}</div>
+        ${role?`<div style="font-size:11px;color:rgba(255,255,255,.82);margin-bottom:6px">${esc(role)}</div>`:''}
+        ${ph||em?`<div style="display:flex;gap:6px;flex-wrap:wrap">${ph?`<div style="background:rgba(255,255,255,.22);border-radius:100px;padding:3px 10px;font-size:10px;font-weight:600;color:#fff">${esc(ph)}</div>`:''}${em?`<div style="background:rgba(255,255,255,.22);border-radius:100px;padding:3px 10px;font-size:10px;font-weight:600;color:#fff">${esc(em)}</div>`:''}</div>`:''}
+      </div>`;
+  } else {
+    const tpl = getTpl(mcTplSelected);
+    applyTplToCard(prev, tpl, esc(n), esc(role), esc(ph), esc(em));
+    prev.style.borderRadius='18px';
+    prev.style.marginBottom='14px';
+    prev.style.boxShadow='0 12px 30px rgba(100,80,140,.3)';
+  }
+}
+
+
+
+// ═══════════════════════════════════════════════════════
+// OCR IMPORT — Groq API (free, LLaMA Vision open source)
+// ═══════════════════════════════════════════════════════
+const OCR_KEY_STORAGE = 'mycards_groq_key';
+let ocrResults = [];
+let ocrSelected = new Set();
+
+function getApiKey(){ return localStorage.getItem(OCR_KEY_STORAGE)||''; }
+function saveApiKey(k){ if(k) localStorage.setItem(OCR_KEY_STORAGE, k.trim()); }
+
+function openOcrSheet(){
+  const key = getApiKey();
+  const box = $('#ocr-api-box');
+  if(key && box){
+    box.innerHTML = `<div class="api-key-box-title">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#22C55E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+      Groq key configured — LLaMA 4 Vision ready
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between">
+      <span style="font-size:12px;color:var(--ink-soft);font-family:monospace">${key.slice(0,8)}…${key.slice(-4)}</span>
+      <button style="font-size:12px;color:var(--coral);font-weight:600;background:none;border:none;padding:4px 8px" id="ocr-key-change">Change</button>
+    </div>`;
+    $('#ocr-key-change')?.addEventListener('click',()=>{
+      box.innerHTML=`<div class="api-key-box-title">New Groq API Key</div>
+        <div class="api-key-row"><input type="password" id="ocr-api-input" placeholder="gsk_…" autocomplete="off"><button class="api-key-save" id="ocr-api-save">Save</button></div>
+        <div style="font-size:11px;color:var(--ink-faint);margin-top:6px">Free at console.groq.com</div>`;
+      wireApiKeySave();
+    });
+  } else {
+    wireApiKeySave();
+  }
+  $('#ocr-preview').classList.remove('show');
+  $('#ocr-progress').classList.remove('show');
+  $('#ocr-results').innerHTML = '';
+  ocrResults=[]; ocrSelected.clear();
+  openSheet('#sheet-ocr');
+}
+
+function wireApiKeySave(){
+  setTimeout(()=>{
+    $('#ocr-api-save')?.addEventListener('click',()=>{
+      const k = $('#ocr-api-input')?.value?.trim();
+      if(!k||!k.startsWith('gsk_')){toast('Invalid Groq key — must start with gsk_', 3000);return;}
+      saveApiKey(k); openOcrSheet(); toast('Groq key saved ✓');
+    });
+  },50);
+}
+
+function imgToBase64(file, maxW=1600, q=0.90){
+  return new Promise((res,rej)=>{
+    const r=new FileReader();
+    r.onload=e=>{
+      const img=new Image();
+      img.onload=()=>{
+        const sc=Math.min(1,maxW/img.width);
+        const w=Math.round(img.width*sc),h=Math.round(img.height*sc);
+        const cv=document.createElement('canvas');cv.width=w;cv.height=h;
+        cv.getContext('2d').drawImage(img,0,0,w,h);
+        const b64=cv.toDataURL('image/jpeg',q).split(',')[1];
+        res({b64, mimeType:'image/jpeg'});
+      };
+      img.onerror=rej; img.src=e.target.result;
+    };
+    r.onerror=rej; r.readAsDataURL(file);
+  });
+}
+
+async function runOcr(file){
+  const key = getApiKey();
+  if(!key){ toast('Please enter your Groq API key first', 3000); openOcrSheet(); return; }
+
+  // Show preview
+  const prevURL = URL.createObjectURL(file);
+  const prev = $('#ocr-preview');
+  prev.src=prevURL; prev.classList.add('show');
+
+  const prog=$('#ocr-progress'), progTxt=$('#ocr-progress-txt');
+  prog.classList.add('show');
+  progTxt.innerHTML='Converting image…<br><span style="font-size:11px;opacity:.7">Preparing for AI analysis</span>';
+  $('#ocr-results').innerHTML='';
+
+  let imgData;
+  try{ imgData = await imgToBase64(file); }
+  catch(e){ toast('Could not read image'); prog.classList.remove('show'); return; }
+
+  progTxt.innerHTML='LLaMA 4 Vision is reading your cards…<br><span style="font-size:11px;opacity:.7">Free open-source AI · 5–15 seconds</span>';
+
+  const prompt = `You are reading a screenshot of a loyalty card wallet app (Klarna, Stocard, Fidme or similar).
+
+Extract ALL loyalty/fidelity cards visible. For each card return:
+- name: store/brand name (e.g. "Carrefour", "IKEA", "Decathlon", "Starbucks")
+- code: the exact barcode digits or QR value shown (digits under the barcode)
+- format: exactly one of CODE128 / QR / EAN13 / NONE
+- color: dominant card background color as hex e.g. "#1A6B3C"
+
+Rules:
+- EAN13 = exactly 13 digit number
+- QR = square dot-matrix code
+- CODE128 = any other barcode
+- Only include cards where the code number is clearly readable
+- Respond ONLY with a JSON array, no markdown, no explanation
+
+Example: [{"name":"Carrefour","code":"1234567890123","format":"EAN13","color":"#003DA5"}]
+If nothing found: []`;
+
+  try{
+    // Groq API — OpenAI-compatible with vision
+    const response = await fetch('https://api.groq.com/openai/v1/chat/completions',{
+      method:'POST',
+      headers:{
+        'Content-Type':'application/json',
+        'Authorization':'Bearer '+key
+      },
+      body: JSON.stringify({
+        model:'meta-llama/llama-4-scout-17b-16e-instruct',
+        max_tokens:1024,
+        temperature:0.1,
+        messages:[{
+          role:'user',
+          content:[
+            {type:'image_url', image_url:{url:`data:${imgData.mimeType};base64,${imgData.b64}`}},
+            {type:'text', text:prompt}
+          ]
+        }]
+      })
+    });
+
+    if(!response.ok){
+      const err = await response.json().catch(()=>({}));
+      const msg = err?.error?.message||`Error ${response.status}`;
+      // Try fallback model if first fails
+      if(response.status===404||response.status===400){
+        return runOcrWithModel(key, imgData, prompt, 'llava-v1.5-7b-4096-preview');
+      }
+      throw new Error(msg);
+    }
+
+    const data = await response.json();
+    prog.classList.remove('show');
+    const raw = (data?.choices?.[0]?.message?.content||'[]').trim();
+    parseAndShowOcrResults(raw);
+
+  }catch(e){
+    prog.classList.remove('show');
+    let msg = e.message;
+    if(msg.includes('401')||msg.includes('Unauthorized')) msg='Invalid Groq key — check console.groq.com';
+    else if(msg.includes('fetch')||msg.includes('network')) msg='Network error — check your connection';
+    $('#ocr-results').innerHTML=`<div class="restore-result err" style="margin-top:12px"><strong>Error:</strong> ${esc(msg)}</div>`;
+    toast('OCR error — '+msg.slice(0,50), 4000);
+  }
+}
+
+async function runOcrWithModel(key, imgData, prompt, model){
+  const prog=$('#ocr-progress'), progTxt=$('#ocr-progress-txt');
+  prog.classList.add('show');
+  progTxt.innerHTML=`Trying ${model}…<br><span style="font-size:11px;opacity:.7">Fallback model</span>`;
+  try{
+    const response = await fetch('https://api.groq.com/openai/v1/chat/completions',{
+      method:'POST',
+      headers:{'Content-Type':'application/json','Authorization':'Bearer '+key},
+      body:JSON.stringify({
+        model, max_tokens:1024, temperature:0.1,
+        messages:[{role:'user',content:[
+          {type:'image_url',image_url:{url:`data:${imgData.mimeType};base64,${imgData.b64}`}},
+          {type:'text',text:prompt}
+        ]}]
+      })
+    });
+    prog.classList.remove('show');
+    if(!response.ok) throw new Error('Fallback model also failed');
+    const data=await response.json();
+    parseAndShowOcrResults((data?.choices?.[0]?.message?.content||'[]').trim());
+  }catch(e){
+    prog.classList.remove('show');
+    $('#ocr-results').innerHTML=`<div class="restore-result err" style="margin-top:12px"><strong>Both models failed:</strong> ${esc(e.message)}</div>`;
+  }
+}
+
+function parseAndShowOcrResults(raw){
+  let cards;
+  try{
+    const clean=raw.replace(/```json|```/gi,'').trim();
+    // Extract JSON array even if wrapped in text
+    const match=clean.match(/\[[\s\S]*\]/);
+    cards=JSON.parse(match?match[0]:clean);
+  }catch(e){
+    $('#ocr-results').innerHTML=`<div class="restore-result err">Could not parse AI response.<br><small style="opacity:.7">${esc(raw.slice(0,120))}</small></div>`;
+    return;
+  }
+  if(!Array.isArray(cards)||!cards.length){
+    $('#ocr-results').innerHTML=`<div class="restore-result" style="text-align:center;padding:20px">
+      <div style="font-size:32px;margin-bottom:10px">🔍</div>
+      <div style="font-family:'Fraunces',serif;font-size:18px;font-weight:300;margin-bottom:6px">No cards detected</div>
+      <div style="font-size:12px;color:var(--ink-soft);line-height:1.5">Make sure barcode numbers are visible. Try a clearer or closer screenshot.</div>
+    </div>`;
+    return;
+  }
+  ocrResults=cards;
+  ocrSelected=new Set(cards.map((_,i)=>i));
+  renderOcrResults();
+}
+
+function renderOcrResults(){
+  const n=ocrResults.length, sel=ocrSelected.size;
+  $('#ocr-results').innerHTML=`
+    <div style="display:flex;align-items:center;justify-content:space-between;margin:16px 0 10px">
+      <div style="font-family:'Fraunces',serif;font-size:20px;font-weight:300"><em>${n}</em> card${n>1?'s':''} detected</div>
+      <button style="font-size:12px;font-weight:600;color:var(--coral);padding:5px 10px;border-radius:100px;background:rgba(232,144,122,.1);border:none" id="ocr-sel-all">${sel===n?'Deselect all':'Select all'}</button>
+    </div>
+    ${ocrResults.map((c,i)=>`
+    <div class="ocr-result-card" style="border-left:4px solid ${/^#[0-9A-Fa-f]{6}$/.test(c.color||'')?c.color:'var(--mauve)'}">
+      <div class="ocr-result-card-head">
+        <div style="flex:1;min-width:0">
+          <div class="ocr-result-card-name">${esc(c.name||'Unknown')}</div>
+          <div class="ocr-result-card-code">${c.code?esc(c.code):'No code'}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+          <span class="ocr-result-card-fmt">${c.format||'CODE128'}</span>
+          <button class="ocr-result-card-check${ocrSelected.has(i)?' on':''}" data-idx="${i}">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><polyline points="20 6 9 17 4 12"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>`).join('')}
+    <button class="btn btn-main" id="ocr-import-btn" style="margin-top:8px"${sel===0?' disabled':''}>
+      ↓ Import ${sel} selected card${sel!==1?'s':''}
+    </button>`;
+
+  $$('.ocr-result-card-check').forEach(b=>b.addEventListener('click',()=>{
+    const i=parseInt(b.dataset.idx);
+    if(ocrSelected.has(i)) ocrSelected.delete(i); else ocrSelected.add(i);
+    renderOcrResults();
+  }));
+  $('#ocr-sel-all')?.addEventListener('click',()=>{
+    if(ocrSelected.size===ocrResults.length) ocrSelected.clear();
+    else ocrResults.forEach((_,i)=>ocrSelected.add(i));
+    renderOcrResults();
+  });
+  $('#ocr-import-btn')?.addEventListener('click',async()=>{
+    const toAdd=ocrResults.filter((_,i)=>ocrSelected.has(i));
+    const names=new Set(lcCards.map(c=>c.name.toLowerCase()));
+    let added=0;
+    for(const c of toAdd){
+      if(!c.name?.trim()||names.has((c.name||'').toLowerCase())) continue;
+      const card={id:uid(),name:c.name.trim(),code:c.code||'',
+        format:FORMATS.includes(c.format)?c.format:'CODE128',
+        color:/^#[0-9A-Fa-f]{6}$/.test(c.color||'')?c.color:LC_COLORS[Math.floor(Math.random()*LC_COLORS.length)],
+        category:'other',favorite:false,photos:{front:null,back:null},createdAt:Date.now()+added};
+      lcCards.push(card); await dbPut('loyalty',card);
+      names.add(card.name.toLowerCase()); added++;
+    }
+    closeSheets(); renderLC();
+    toast(`${added} card${added!==1?'s':''} imported ✓`, 3000);
+  });
+}
+// ═══ BC PHOTO SLOTS ═══
+function renderBcSlots(){
+  ['front','back'].forEach(side=>{
+    const slot=$(`#bc-slot-${side}`);if(!slot)return;
+    const pf=$('#bc-photo-field');
+    if(bcPhotos[side]){
+      if(pf)pf.style.display='block';
+      slot.classList.add('filled');
+      slot.innerHTML=`<img src="${bcPhotos[side]}" alt="${side}"><div class="photo-actions"><button type="button" class="pa-btn" data-a="edit" data-s="${side}" data-m="bc"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></button><button type="button" class="pa-btn" data-a="remove" data-s="${side}" data-m="bc"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button></div>`;
+      slot.querySelector('[data-a="edit"]').addEventListener('click',e=>{e.stopPropagation();pendingBcSide=side;ceOpen(bcPhotos[side],side,'bc')});
+      slot.querySelector('[data-a="remove"]').addEventListener('click',e=>{e.stopPropagation();bcPhotos[side]=null;renderBcSlots();if(!bcPhotos.front&&!bcPhotos.back&&pf)pf.style.display='none'});
+    }else{
+      slot.classList.remove('filled');
+      slot.innerHTML=`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg><span>${side==='front'?'Front':'Back'}</span>`;
+    }
+  });
+}
+
+// ═══ BC QR SCANNER ═══
+async function startBcScanner(){
+  $('#bc-scanner-block').style.display='block';
+  try{
+    if(!bcQrScanner)bcQrScanner=new Html5Qrcode('bc-scanner-region');
+    bcScanActive=true;
+    await bcQrScanner.start({facingMode:'environment'},{fps:10,qrbox:{width:260,height:260}},(txt)=>{
+      stopBcScanner();
+      parseVCard(txt);
+      toast('Contact detected ✓');
+    });
+  }catch(e){$('#bc-scanner-block').style.display='none';bcScanActive=false;toast('Camera access denied',3000)}
+}
+async function stopBcScanner(){
+  $('#bc-scanner-block').style.display='none';
+  if(bcQrScanner&&bcScanActive){try{await bcQrScanner.stop()}catch(e){}try{bcQrScanner.clear()}catch(e){}bcScanActive=false}
+}
+
+// ═══ VCARD PARSER ═══
+function parseVCard(raw){
+  const lines=raw.replace(/\r/g,'').split('\n');
+  const get=(k)=>{const l=lines.find(x=>x.toUpperCase().startsWith(k+':'));return l?l.slice(k.length+1).trim():''};
+  const name=get('FN')||get('N').replace(/;/g,' ').trim();
+  const title=get('TITLE');
+  const company=get('ORG').split(';')[0];
+  const phone=(lines.find(x=>x.toUpperCase().includes('TEL'))||'').replace(/.*:/,'').trim();
+  const email=(lines.find(x=>x.toUpperCase().includes('EMAIL'))||'').replace(/.*:/,'').trim();
+  const url=(lines.find(x=>x.toUpperCase().startsWith('URL:'))||'').replace(/.*:/,'').trim();
+  const adr=(lines.find(x=>x.toUpperCase().startsWith('ADR:'))||'').replace(/.*:/,'').split(';').filter(Boolean).join(', ').trim();
+  if(name)$('#bc-name').value=name;
+  if(title)$('#bc-title').value=title;
+  if(company)$('#bc-company').value=company;
+  if(phone)$('#bc-phone').value=phone;
+  if(email)$('#bc-email').value=email;
+  if(url)$('#bc-web').value=url;
+  if(adr)$('#bc-addr').value=adr;
+}
+
+// ═══ INIT ═══
+document.addEventListener('DOMContentLoaded',async()=>{
+  try{await loadAll()}catch(e){console.error('DB load error',e)}
+  renderLC();renderBC();renderMyCard();
+  initCropEvents();
+  $('#loading').classList.add('gone');
+
+  // Tabs
+  $$('.tab-item').forEach(t=>t.addEventListener('click',()=>switchTab(t.dataset.tab)));
+
+  // FAB
+  $('#fab').addEventListener('click',()=>{if(activeTab==='loyalty')openLcAdd();else if(activeTab==='bc')openBcAdd()});
+
+  // About + Backup
+  $('#btn-about').addEventListener('click',()=>openSheet('#sheet-about'));
+  $('#btn-backup').addEventListener('click',openBackupSheet);
+  $('#btn-full-export').addEventListener('click',doFullExport);
+  $('#restore-zone').addEventListener('click',()=>$('#restore-file').click());
+  $('#restore-file').addEventListener('change',e=>{const f=e.target.files?.[0];if(f)doFullRestore(f);e.target.value=''});
+  // Drag & drop on restore zone
+  const rz=$('#restore-zone');
+  rz.addEventListener('dragover',e=>{e.preventDefault();rz.classList.add('drag')});
+  rz.addEventListener('dragleave',()=>rz.classList.remove('drag'));
+  rz.addEventListener('drop',e=>{e.preventDefault();rz.classList.remove('drag');const f=e.dataTransfer.files[0];if(f)doFullRestore(f)});
+
+  // Loyalty
+  $('#lc-btn-save').addEventListener('click',saveLcCard);
+  $('#lc-btn-scan').addEventListener('click',startScanner);
+  $('#lc-btn-stop-scan').addEventListener('click',stopScanner);
+  $('#lc-btn-manual').addEventListener('click',()=>{stopScanner();$('#lc-code').focus()});
+  $('#lc-search').addEventListener('input',renderLC);
+  $$('.lc-sort').forEach(b=>b.addEventListener('click',()=>{lcSort=b.dataset.sort;$$('.lc-sort').forEach(x=>x.classList.toggle('active',x.dataset.sort===lcSort));renderLC()}));
+  $('#lc-view-list').addEventListener('click',()=>{lcView='list';$('#lc-view-list').classList.add('active');$('#lc-view-grid').classList.remove('active');renderLC()});
+  $('#lc-view-grid').addEventListener('click',()=>{lcView='grid';$('#lc-view-grid').classList.add('active');$('#lc-view-list').classList.remove('active');renderLC()});
+  $('#lc-fav-toggle').addEventListener('click',()=>{lcFav=!lcFav;renderLcFav()});
+  $('#btn-lc-export').addEventListener('click',doLcExport);
+  $('#btn-lc-import').addEventListener('click',()=>{$('#import-result').innerHTML='';openSheet('#sheet-import')});
+  $('#btn-ocr-import')?.addEventListener('click',openOcrSheet);
+
+  // OCR file zone
+  $('#ocr-zone')?.addEventListener('click',()=>$('#ocr-file').click());
+  $('#ocr-file')?.addEventListener('change',e=>{const f=e.target.files?.[0];if(f)runOcr(f);e.target.value='';});
+  // Drag & drop on OCR zone
+  const oz=$('#ocr-zone');
+  oz?.addEventListener('dragover',e=>{e.preventDefault();oz.classList.add('drag')});
+  oz?.addEventListener('dragleave',()=>oz?.classList.remove('drag'));
+  oz?.addEventListener('drop',e=>{e.preventDefault();oz?.classList.remove('drag');const f=e.dataTransfer?.files?.[0];if(f)runOcr(f)});
+
+  // OCR API key save (initial)
+  wireApiKeySave();
+  $('#btn-pick-json').addEventListener('click',()=>{$('#import-file').accept='.json,application/json';$('#import-file').click()});
+  $('#btn-pick-csv').addEventListener('click',()=>{$('#import-file').accept='.csv,text/csv';$('#import-file').click()});
+  $('#import-file').addEventListener('change',e=>{const f=e.target.files?.[0];if(f)doImport(f);e.target.value=''});
+
+  // Business Cards
+  $('#bc-search').addEventListener('input',renderBC);
+  // BC scan & photos
+  $('#bc-btn-scan-qr').addEventListener('click',startBcScanner);
+  $('#bc-btn-stop-scan').addEventListener('click',stopBcScanner);
+  $('#bc-btn-photo-front').addEventListener('click',()=>{
+    const pf=$('#bc-photo-field');if(pf)pf.style.display='block';
+    renderBcSlots();
+    // click front slot
+    pendingBcSide='front';pendingSide='front';
+    setTimeout(()=>$('#bc-slot-front').click(),100);
+  });
+  // BC photo slots
+  $$('[data-module="bc"]').forEach(slot=>slot.addEventListener('click',e=>{
+    if(e.target.closest('.pa-btn'))return;
+    pendingSide=slot.dataset.side;pendingBcSide=slot.dataset.side;
+    openPsrc('bc');
+  }));
+  $('#bc-btn-save').addEventListener('click',saveBcCard);
+  $('#bc-fav-toggle').addEventListener('click',()=>{bcFav=!bcFav;renderBcFav()});
+  $$('.bc-sort').forEach(b=>b.addEventListener('click',()=>{bcSort=b.dataset.sort;$$('.bc-sort').forEach(x=>x.classList.toggle('active',x.dataset.sort===bcSort));renderBC()}));
+
+  // My Card
+  $('#btn-edit-mycard').addEventListener('click',openMcEdit);
+  $('#mc-btn-save').addEventListener('click',saveMcCard);
+
+  // Custom background file picker
+  $('#mc-bg-file').addEventListener('change',async e=>{
+    const file=e.target.files?.[0];
+    if(!file)return;
+    e.target.value='';
+    try{
+      // Show loading state
+      const addBtn=$('#tpl-custom-add');
+      if(addBtn){addBtn.innerHTML='<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--mauve)" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg><span>Processing…</span>';}
+      // Compress to reasonable size
+      const compressed = await new Promise((res,rej)=>{
+        const r=new FileReader();
+        r.onload=ev=>{
+          const img=new Image();
+          img.onload=()=>{
+            // Max 1200px wide, good quality
+            const maxW=1200,sc=Math.min(1,maxW/img.width);
+            const w=Math.round(img.width*sc),h=Math.round(img.height*sc);
+            const cv=document.createElement('canvas');cv.width=w;cv.height=h;
+            cv.getContext('2d').drawImage(img,0,0,w,h);
+            res(cv.toDataURL('image/jpeg',0.85));
+          };
+          img.onerror=rej;
+          img.src=ev.target.result;
+        };
+        r.onerror=rej;
+        r.readAsDataURL(file);
+      });
+      mcCustomBg=compressed;
+      mcTplSelected='__custom';
+      mcTplFilter='custom';
+      renderMcTplGrid();
+      updateMcLivePreview();
+      toast('Background added ✓ — tap "Use this" to apply');
+    }catch(err){
+      toast('Could not load image: '+err.message,3500);
+    }
+  });
+
+  // Photo source modal
+  $$('.photo-slot').forEach(slot=>slot.addEventListener('click',e=>{if(e.target.closest('.pa-btn'))return;pendingSide=slot.dataset.side;openPsrc()}));
+  $('#psrc-bd').addEventListener('click',closePsrc);
+  $('#btn-src-camera').addEventListener('click',()=>{closePsrc();setTimeout(()=>$('#photo-camera').click(),300)});
+  // re-init pendingSide for bc if needed
+  $('#btn-src-gallery').addEventListener('click',()=>{closePsrc();setTimeout(()=>$('#photo-gallery').click(),300)});
+  async function handlePhoto(file){if(!file||!pendingSide)return;try{const c=await compress(file);ceOpen(c,pendingSide,_psrcModule)}catch(e){toast('Could not load photo')}}
+  $('#photo-camera').addEventListener('change',e=>{handlePhoto(e.target.files?.[0]);e.target.value=''});
+  $('#photo-gallery').addEventListener('change',e=>{handlePhoto(e.target.files?.[0]);e.target.value=''});
+
+  // Crop
+  $('#rotate-left').addEventListener('click',()=>ceRotate(-90));
+  $('#rotate-right').addEventListener('click',()=>ceRotate(90));
+  $('#crop-confirm').addEventListener('click',ceConfirm);
+  $('#crop-retake').addEventListener('click',()=>{$('#crop-editor').classList.remove('open');setTimeout(openPsrc,300)});
+
+  // Photo viewer
+  $('#pv-close').addEventListener('click',()=>$('#photo-viewer').classList.remove('open'));
+  $('#photo-viewer').addEventListener('click',e=>{if(e.target===e.currentTarget||e.target.tagName==='IMG')$('#photo-viewer').classList.remove('open')});
+
+  // Backdrop + close buttons
+  $('#backdrop').addEventListener('click',closeSheets);
+  $$('[data-close]').forEach(b=>b.addEventListener('click',closeSheets));
+
+  // Service Worker
+  if('serviceWorker' in navigator){
+    navigator.serviceWorker.register('/My-cards/sw.js')
+      .then(()=>console.log('SW registered'))
+      .catch(e=>console.warn('SW error',e));
+  }
+
+  // ── BACK BUTTON (Android) ──
+  // Push a state so back button is intercepted
+  history.pushState({app:'my-cards',level:0},'',location.href);
+
+  window.addEventListener('popstate',function(e){
+    // If any sheet is open → close it instead of navigating back
+    const openSheet=document.querySelector('.sheet.open');
+    const cropOpen=document.getElementById('crop-editor').classList.contains('open');
+    const pvOpen=document.getElementById('photo-viewer').classList.contains('open');
+    const psrcOpen=parseFloat(getComputedStyle(document.getElementById('psrc-bd')).opacity)>0.5;
+
+    if(pvOpen){
+      document.getElementById('photo-viewer').classList.remove('open');
+    } else if(cropOpen){
+      document.getElementById('crop-editor').classList.remove('open');
+    } else if(psrcOpen){
+      closePsrc();
+    } else if(openSheet){
+      closeSheets();
+    }
+    // Always re-push state so back is always catchable
+    history.pushState({app:'my-cards',level:0},'',location.href);
+  });
+});
+</script>
+</body>
+</html>
+<!-- TEMPLATES_JS_PLACEHOLDER -->

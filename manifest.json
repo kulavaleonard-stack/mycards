@@ -1,0 +1,30 @@
+{
+  "name": "My Cards",
+  "short_name": "My Cards",
+  "description": "Your personal loyalty card wallet",
+  "start_url": "/My-cards/",
+  "scope": "/My-cards/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#EFE6FA",
+  "theme_color": "#E8907A",
+  "icons": [
+    {
+      "src": "/My-cards/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/My-cards/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": [
+    "utilities",
+    "lifestyle"
+  ],
+  "lang": "en"
+}
